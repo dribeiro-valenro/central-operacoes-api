@@ -4,7 +4,7 @@ name: Publicar operacoes-api
 on:
   push:
     branches: [main]
-    paths: ['supabase/functions/operacoes-api/**']
+    paths: ['supabase/functions/operacoes-api/**', '.github/workflows/deploy-api.yml']
   workflow_dispatch: {}
 permissions:
   contents: read
@@ -19,4 +19,4 @@ jobs:
       - name: "Deploy (verify_jwt desligado, como hoje; a API faz o próprio login)"
         env:
           SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
-        run: supabase functions deploy operacoes-api --project-ref tmfhizqwrznlqvdndeig --no-verify-jwt --use-api
+        run: supabase functions deploy operacoes-api --project-ref tmfhizqwrznlqvdndeig --no-verify-jwt --use-api --yes
