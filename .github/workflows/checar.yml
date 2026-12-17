@@ -1,0 +1,21 @@
+# Roda em toda proposta (pull request): confere sintaxe da API e procura segredos.
+# Se ficar vermelho, NÃO aprove o merge.
+name: Checar proposta
+on:
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  checar:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - name: Sintaxe da operacoes-api (esbuild)
+        run: npx --yes esbuild@0.24.0 supabase/functions/operacoes-api/index.ts --format=esm --outfile=/tmp/api.mjs --log-level=error
+      - name: Nenhum segredo no código
+        run: |
+          if grep -rEn "eyJhbGci|sb_secret_|github_pat_|service_role\"?\s*[:=]\s*['\"]ey" supabase/; then
+            echo "::error::Possível segredo no código. Não faça o merge."; exit 1; fi

@@ -1,0 +1,22 @@
+# Publica a operacoes-api no Supabase quando uma proposta é aprovada (merge na main).
+# O token fica só em Settings › Secrets › SUPABASE_ACCESS_TOKEN.
+name: Publicar operacoes-api
+on:
+  push:
+    branches: [main]
+    paths: ['supabase/functions/operacoes-api/**']
+  workflow_dispatch: {}
+permissions:
+  contents: read
+concurrency: { group: deploy-api, cancel-in-progress: false }
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: supabase/setup-cli@v1
+        with: { version: latest }
+      - name: Deploy (verify_jwt desligado, como está hoje: a API faz o próprio login)
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+        run: supabase functions deploy operacoes-api --project-ref tmfhizqwrznlqvdndeig --no-verify-jwt --use-api
