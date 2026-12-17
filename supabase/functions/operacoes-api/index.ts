@@ -38,8 +38,7 @@
 //   GET  /seenc/resumo?mes=AAAA-MM&tipo=separacao   cobertura dos uploads por dia e loja + totais por operador (tela seenc: ver)
 //   POST /seenc/carga {tipo, cnpj_id, periodo_ini, periodo_fim, arquivo, linhas} → id · /seenc/carga/linhas {carga_id, linhas[≤2000]}
 //        /seenc/carga/fim {carga_id} · /seenc/carga/excluir {carga_id}                       (tela seenc: editar)
-//   GET  /separacao?de=&ate=         Inteligência de Separação: pedidos e pares por dia de coleta × loja × marketplace × forma (tela separacao: ver)
-//   POST /separacao/coletar {dias:[0]}  busca na API Weesu (orders/items) — agendada (x-cron-secret) ou manual (tela separacao: editar)
+//   (17/12/2026: /separacao e /separacao/coletar saíram com a Inteligência de Separação; a API Weesu não é mais usada)
 //   GET  /insumos · /insumos/item?id|codigo · /insumos/movs?de&ate (ver) · POST /insumos/mov {item_id, tipo, qtd|contado, custo_unit, nf, fornecedor, pedido, lote, so_custo, data, obs} · /insumos/nf {data, nf, fornecedor, pedido, so_custo, itens[{item_id, qtd, custo_unit, lote}]} (editar)
 //        · GET /insumos/nf?nf&fornecedor (ver) · POST /insumos/item · /insumos/mov/editar {id, …} · /insumos/mov/excluir {id} · /insumos/nf/editar {data, nf, fornecedor, pedido, so_custo, linhas[{id, qtd, custo_unit, lote, excluir} | {novo, item_id, qtd, custo_unit, lote}]} (gerir)
 //   GET  /estoque?loja=todas · /estoque/busca?loja&q · POST /estoque/enderecos {loja, posicoes[]} (tela estoque: ver) · POST /estoque/inventario {loja, posicoes[], data, pessoa (login), obs} (editar)
@@ -48,7 +47,6 @@
 //   GET  /vendafunc · /vendafunc/estoque?loja&q · /vendafunc/financeiro?de&ate · /vendafunc/resumo?de=AAAA-MM&ate=AAAA-MM   Venda Funcionários (quadro, estoque para escolher o par, parcelas)
 //   POST /vendafunc/salvar · /vendafunc/status {id, status: separado|entregue|cancelado|voltar} · /vendafunc/baixa {parcela_id, pago_em, valor | estornar}
 //   GET  /ressuprimento?loja=DIGOS&dias=28   curva A/B × estoque da área de ressuprimento: o que repor e o que devolver (tela ressuprimento: ver)
-//   POST /ressuprimento/estoque {cnpj_id}   atualiza o estoque por endereço pela API Weesu (stock/address), em etapas — agendada ou manual (editar)
 //   POST /ressuprimento/arquivo {cnpj_id, sync_id?, linhas[≤5000], fim}   estoque pelo arquivo do Seenc (plano B) · /ressuprimento/config (editar)
 //   POST /ressuprimento/vendas {cnpj_id, mes:'AAAA-MM', inicio, fim, linhas[≤5000]}   relatório "Vendas por variação" do Seenc → base da curva (editar)
 //   GET  /picking?de=AAAA-MM-DD&ate=AAAA-MM-DD   mapa de separação: itens → posição, pedidos, estoque por rua, importações (tela seenc: ver)
@@ -97,9 +95,9 @@
 // (coluna usuarios_portal.permissoes). A checagem é feita AQUI, em toda chamada;
 // esconder o menu no portal é só conveniência.
 //
-// Secrets: OPERACOES_CRON_SECRET (mesmo da função coletar; o agendamento da Inteligência de Separação usa o mesmo, via Vault).
+// Secrets: OPERACOES_CRON_SECRET (agendamentos do pg_cron: disparo do robô do Seenc).
 // OPERACOES_ROBO_SECRET: segredo do robô do GitHub Actions que sobe o relatório "Ações de usuários" do Seenc (/robo/seenc/carga…).
-// WEESU_CRED_DIGOS, WEESU_CRED_CACAL, WEESU_CRED_DROSA: credencial da API partner da Weesu de cada loja (usuario:senha), as mesmas da operacoes-coletar.
+// (17/12/2026: WEESU_CRED_* não são mais lidas — a API Weesu saiu; podem ser apagadas dos Secrets.)
 // SUPABASE_SECRET_KEYS (ou SUPABASE_SERVICE_ROLE_KEY) já vem pronto: usado só para criar login e trocar senha.
 // Opcional: OPERACOES_DOMINIO_LOGIN (padrão op.valenro.local), usado para
 // quem entra só com usuário/PIN: "arthur.magdaleno" -> arthur.magdaleno@op.valenro.local
@@ -346,7 +344,9 @@ async function listarPessoas() {
       select lower(btrim(usuario)) as u, max(dia) as ultimo,
              sum(separacoes) filter (where dia >= current_date - 60) as sep60,
              array_agg(distinct cnpj_id order by cnpj_id) as lojas
-      from operacoes.perf_dia group by 1)
+      from (select usuario, dia, separacoes, cnpj_id from operacoes.perf_dia
+            -- 17/12: a perf_dia (API Weesu) parou em 11/12; o nome de quem bipa agora vem das ações do Seenc (robô)
+            union all select operador, dia, (tipo = 'separacao')::int, cnpj_id from operacoes.seenc_acoes where coalesce(operador, '') <> '') b group by 1)
     select coalesce(w.u, c.usuario) as usuario, c.funcao, coalesce(c.ativo, true) as ativo, c.obs,
            w.ultimo::text as ultimo, coalesce(w.sep60, 0)::int as sep60, coalesce(w.lojas, '{}') as lojas,
            c.atualizado_em
@@ -572,7 +572,7 @@ async function listarFull(ini: string | null, fim: string | null) {
   // sugestões de coletador: quem já coletou Full, quem aparece no WMS nos últimos 90 dias e quem foi classificado
   const nomes = await sql<{ n: string }[]>`
     select unnest(coletadores) as n from operacoes.full_coletas
-    union select lower(btrim(usuario)) from operacoes.perf_dia where dia >= current_date - 90 and separacoes > 0
+    union select lower(btrim(operador)) from operacoes.seenc_acoes where dia >= current_date - 90 and tipo = 'separacao' and coalesce(operador, '') <> ''
     union select usuario from operacoes.colaboradores where ativo
     order by 1`;
   const lojas = await sql`select id, nome from operacoes.cnpjs where ativo order by (id <> 'DIGOS'), nome`;
@@ -1971,12 +1971,14 @@ async function dimensionamento(semana: string) {
   const full = await sql`select data_expedicao::text as data, coalesce(sum(coalesce(pares_envio, pares_plan)), 0)::int as pares
     from operacoes.full_envios where status <> 'cancelado' and data_expedicao between ${semana}::date and ${fim}::date group by 1 order by 1`;
   const pedidos = await sql`select extract(isodow from dia)::int as dow, round(avg(sep))::int as sep, round(avg(conf))::int as conf
-    from (select dia, sum(separacoes) as sep, sum(conferencias) as conf from operacoes.perf_dia where dia >= ${h0}::date and dia < ${hojeBRT()}::date group by dia) x group by 1`;
+    -- 17/12: mesma conta da antiga perf_dia (API Weesu), agora pelas ações do Seenc: separações e conferências = linhas (item × pedido)
+    from (select dia, count(*) filter (where tipo = 'separacao') as sep, count(*) filter (where tipo = 'conferencia') as conf
+      from operacoes.seenc_acoes where tipo in ('separacao', 'conferencia') and dia >= ${h0}::date and dia < ${hojeBRT()}::date group by dia) x group by 1`;
   const cross = await sql`select extract(isodow from data)::int as dow, round(avg(t))::int as pacotes
     from (select data, sum(total) as t from operacoes.cross_coletas where data >= ${h0}::date and data < ${hojeBRT()}::date group by data) x group by 1`;
   // pessoas operacionais ativas: quem trabalhou nas últimas 4 semanas (WMS e apontamentos do FULL), sem líderes, gestão e inativos
   const [{ n }] = await sql`select count(*)::int as n from (
-      select lower(btrim(usuario)) as u from operacoes.perf_dia where dia >= ${h0}::date
+      select lower(btrim(operador)) as u from operacoes.seenc_acoes where dia >= ${h0}::date and coalesce(operador, '') <> ''
       union select lower(btrim(x)) from operacoes.full_coletas, unnest(coletadores) x where criado_em >= ${h0}::date
       union select usuario from operacoes.colaboradores where ativo and funcao in ('operacional', 'apoio')) p
     where not exists (select 1 from operacoes.colaboradores c where c.usuario = p.u and (not c.ativo or c.funcao in ('lider', 'gestao')))`;
@@ -2420,158 +2422,9 @@ async function religarFormasIS() {
       where t.cnpj_id = v.cnpj_id and t.pedido = v.pedido and t.item = v.item`;
   return novos.length;
 }
-// trecho da resposta de erro da Weesu (corpo + id de rastreio), para o chamado de suporte — nunca inclui credencial
-async function detalheWeesu(r: Response) {
-  const rid = ['x-request-id', 'x-amzn-requestid', 'x-amz-cf-id', 'cf-ray', 'x-trace-id'].map((h) => r.headers.get(h) && `${h}=${r.headers.get(h)}`).filter(Boolean).join(' ');
-  const corpo = (await r.text().catch(() => '')).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 300);
-  return (rid ? ` · ${rid}` : '') + (corpo ? ` · resposta: ${corpo}` : ' · resposta vazia');
-}
-async function paginaWeesuIS(cred: string, dia: string, offset: number) {
-  const u = `${WEESU_API}${WEESU_ITENS}?startDate=${dia}&endDate=${dia}&limit=100&offset=${offset}&format=json`;
-  const auth = 'Basic ' + btoa(String.fromCharCode(...new TextEncoder().encode(cred)));
-  for (let tent = 0; tent < 2; tent++) {
-    let r: Response;
-    try { r = await fetch(u, { headers: { Authorization: auth, Accept: 'application/json' }, signal: AbortSignal.timeout(60e3) }); }
-    catch (e) { if (tent) return { status: 0, erro: `sem resposta da Weesu (${(e as Error).name})` }; await dormirIS(2000); continue; }
-    if (r.status === 429) return { status: 429, retry: Number(r.headers.get('retry-after')) || null };   // limite da Weesu: a rodada tira a loja e segue
-    if (r.status >= 500 && !tent) { await dormirIS(3000); continue; }
-    if (!r.ok) return { status: r.status, erro: `Weesu respondeu ${r.status}${r.status === 401 ? ' (credencial recusada)' : ''} em ${new Date().toISOString()} · ${new URL(u).pathname}${await detalheWeesu(r)}` };
-    const j = await r.json().catch(() => null) as { paging?: { total?: number }; data?: Record<string, unknown>[] } | null;
-    if (!j || !Array.isArray(j.data)) return { status: r.status, erro: 'resposta da Weesu em formato inesperado' };
-    return { status: 200, total: j.paging?.total ?? null, data: j.data };
-  }
-  return { status: 0, erro: 'sem resposta da Weesu' };
-}
-// Uma rodada. A Weesu limita por credencial (≈ 2 chamadas seguidas → 429), então: 1 página por loja a cada INTERVALO_IS,
-// alternando as lojas (Digos, Cacal, D'Rosa, Digos...), até ~115 s (a função tem 150 s). Cada loja/dia continua de onde parou
-// (operacoes.is_cursor); ao chegar ao fim, volta para 0 — a próxima varredura atualiza os status desde o começo.
-// Levou 429: pula a vez e tenta na volta seguinte; dois 429 seguidos, a loja sai desta rodada e continua na próxima.
-const INTERVALO_IS = 30e3, ORCAMENTO_IS = 115e3;
-// 09/12/2026: Inteligência de Separação PAUSADA (Douglas): o time não usa a tela agora e a API de pedidos está com 502 desde 02/12.
-// A busca a cada 15 min fica desligada (não martela a Weesu nem gera erro). Para religar, troque para true.
-const COLETA_PEDIDOS_API = false;
-async function coletarIS(dias: number[], origem: string) {
-  if (!COLETA_PEDIDOS_API) return { ok: true, pulou: 'Inteligência de Separação pausada desde 09/12/2026: a busca de pedidos na API Weesu está desligada.' };
-  const [rodando] = await sql`select id from operacoes.is_coletas where status = 'rodando' and inicio > now() - interval '3 minutes' limit 1`;
-  if (rodando) return { ok: true, pulou: 'já existe uma busca em andamento' };
-  const t0 = Date.now(), hoje = hojeBRT(), { J, formaCanal } = await contextoIS(), res: Record<string, unknown>[] = [];
-  type Tarefa = { dia: string; offset: number; ini: number; total: number | null; pags: number; linhas: number; h429: number; erro: string | null; fim: boolean; completo: boolean; log?: number };
-  const lojas: { loja: string; cred: string; tarefas: Tarefa[]; fora: boolean; seguidos: number }[] = [];
-  for (const [loja, nomeSecret] of Object.entries(LOJAS_WEESU)) {
-    const cred = Deno.env.get(nomeSecret);
-    if (!cred) { res.push({ loja, status: 'sem_credencial' }); continue; }
-    const tarefas: Tarefa[] = [];
-    for (const d of dias) {
-      const dia = addDias(hoje, -d);
-      const [c] = await sql`select proximo_offset, total, varreduras from operacoes.is_cursor where cnpj_id = ${loja} and dia_venda = ${dia}::date`;
-      if (d >= 3 && (c?.varreduras || 0) >= 1) continue;   // histórico: esse dia já foi buscado inteiro
-      const off = c?.proximo_offset || 0;
-      tarefas.push({ dia, offset: off, ini: off, total: c?.total ?? null, pags: 0, linhas: 0, h429: 0, erro: null, fim: false, completo: false });
-    }
-    lojas.push({ loja, cred, tarefas, fora: false, seguidos: 0 });
-  }
-  const gravar = async (loja: string, dia: string, data: Record<string, unknown>[]) => {
-    const rows = data.filter((r) => String(r.fulfillment || '').toUpperCase() !== 'S' && String(r.reposicao_full || '').toUpperCase() !== 'S');
-    const L = rows.map((r) => { const aprov = brtIS(r.dtahor_aprovada || r.dtahor_criada), canal = formaCanal.get(semAcentoIS(r.desc_forma_entrega)) || null, dc = diaColetaIS(J, canal, loja, aprov);
-      const sku = String(r.sku_produto ?? r.sku_anuncio ?? '').trim();
-      return { cnpj_id: loja, pedido: Number(r.codigo_venda_weesu), item: Number(r.nro_produto_venda) || [...sku].reduce((h, c) => (h * 31 + c.charCodeAt(0)) % 1e9, 7),
-        pedido_mktp: r.numero_pedido_mktp ? String(r.numero_pedido_mktp).slice(0, 60) : null, conta: r.desc_conta_mktp ? String(r.desc_conta_mktp).slice(0, 60) : null,
-        canal: r.canal ? String(r.canal).slice(0, 60) : null, forma: r.desc_forma_entrega ? String(r.desc_forma_entrega).slice(0, 80) : null, canal_id: canal,
-        cod_status: r.cod_status == null ? null : Number(r.cod_status), status: r.status_atual_venda ? String(r.status_atual_venda).slice(0, 60) : null,
-        data_venda: brtIS(r.data_venda)?.dia || dia, aprovado_em: r.dtahor_aprovada || r.dtahor_criada || null, dia_coleta: dc.dia, seq_coleta: dc.seq,
-        sku: sku ? sku.toUpperCase().slice(0, 80) : null, gtin: r.gtin_produto ? String(r.gtin_produto).slice(0, 30) : null,
-        produto: String(r.nome_produto || r.titulo_anuncio || '').slice(0, 200) || null, cor: r.cor ? String(r.cor).slice(0, 60) : null,
-        tamanho: r.atributo_primario ? String(r.atributo_primario).slice(0, 20) : null, quantidade: Number(r.quantidade) || 0 }; })
-      .filter((x) => Number.isFinite(x.pedido) && x.pedido > 0);
-    // vendas Full (o pedido não passa pelo CD): guardadas à parte, só para ver a curva com o Full quando o usuário pedir
-    const FL = data.filter((r) => String(r.fulfillment || '').toUpperCase() === 'S' && String(r.reposicao_full || '').toUpperCase() !== 'S').map((r) => {
-      const sku = String(r.sku_produto ?? r.sku_anuncio ?? '').trim();
-      return { cnpj_id: loja, pedido: Number(r.codigo_venda_weesu), item: Number(r.nro_produto_venda) || [...sku].reduce((h, c) => (h * 31 + c.charCodeAt(0)) % 1e9, 7),
-        conta: r.desc_conta_mktp ? String(r.desc_conta_mktp).slice(0, 60) : null, canal: r.canal ? String(r.canal).slice(0, 60) : null,
-        forma: r.desc_forma_entrega ? String(r.desc_forma_entrega).slice(0, 80) : null, cod_status: r.cod_status == null ? null : Number(r.cod_status),
-        data_venda: brtIS(r.data_venda)?.dia || dia, sku: sku ? sku.toUpperCase().slice(0, 80) : null, produto: String(r.nome_produto || r.titulo_anuncio || '').slice(0, 200) || null,
-        quantidade: Number(r.quantidade) || 0 }; }).filter((x) => Number.isFinite(x.pedido) && x.pedido > 0);
-    if (FL.length) await sql`insert into operacoes.is_itens_full ${sql(FL as never, 'cnpj_id', 'pedido', 'item', 'conta', 'canal', 'forma', 'cod_status', 'data_venda', 'sku', 'produto', 'quantidade')}
-      on conflict (cnpj_id, pedido, item) do update set conta = excluded.conta, canal = excluded.canal, forma = excluded.forma, cod_status = excluded.cod_status,
-        data_venda = excluded.data_venda, sku = excluded.sku, produto = excluded.produto, quantidade = excluded.quantidade, atualizado_em = now()`;
-    if (L.length) await sql`insert into operacoes.is_itens ${sql(L as never, 'cnpj_id', 'pedido', 'item', 'pedido_mktp', 'conta', 'canal', 'forma', 'canal_id', 'cod_status', 'status', 'data_venda', 'aprovado_em', 'dia_coleta', 'seq_coleta', 'sku', 'gtin', 'produto', 'cor', 'tamanho', 'quantidade')}
-      on conflict (cnpj_id, pedido, item) do update set pedido_mktp = excluded.pedido_mktp, conta = excluded.conta, canal = excluded.canal, forma = excluded.forma, canal_id = excluded.canal_id,
-        cod_status = excluded.cod_status, status = excluded.status, data_venda = excluded.data_venda, aprovado_em = excluded.aprovado_em, dia_coleta = excluded.dia_coleta,
-        seq_coleta = excluded.seq_coleta, sku = excluded.sku, gtin = excluded.gtin, produto = excluded.produto, cor = excluded.cor, tamanho = excluded.tamanho,
-        quantidade = excluded.quantidade, atualizado_em = now()`;
-    return L.length;
-  };
-  // rodadas alternando as lojas: em cada uma, cada loja busca 1 página da sua tarefa atual
-  while (Date.now() - t0 < ORCAMENTO_IS) {
-    const tR = Date.now(); let fez = false;
-    for (const lj of lojas) {
-      if (lj.fora || Date.now() - t0 >= ORCAMENTO_IS) continue;
-      const t = lj.tarefas.find((x) => !x.fim); if (!t) continue;
-      if (!t.log) { const [lg] = await sql`insert into operacoes.is_coletas (cnpj_id, dia_venda, origem) values (${lj.loja}, ${t.dia}, ${origem}) returning id`; t.log = Number(lg.id); }
-      const p = await paginaWeesuIS(lj.cred, t.dia, t.offset); fez = true;
-      // 429: pula a vez desta loja e tenta de novo na próxima volta (30 s depois); dois seguidos, sai desta rodada
-      if (p.status === 429) { t.h429++; if (++lj.seguidos >= 2) lj.fora = true; continue; }
-      lj.seguidos = 0;
-      if (p.erro) { t.erro = p.erro; t.fim = true; continue; }
-      t.pags++; t.total = p.total ?? t.total;
-      t.linhas += await gravar(lj.loja, t.dia, p.data || []);
-      const n = (p.data || []).length; t.offset += n;
-      if (n < 100 || (t.total != null && t.offset >= t.total)) { t.fim = true; t.completo = true; }
-    }
-    if (!fez) break;
-    const espera = INTERVALO_IS - (Date.now() - tR);
-    if (Date.now() - t0 + Math.max(0, espera) >= ORCAMENTO_IS) break;
-    if (espera > 0) await dormirIS(espera);
-  }
-  // fecha: guarda onde parou e registra cada loja/dia que foi tocado
-  for (const lj of lojas) for (const t of lj.tarefas) {
-    if (!t.log) continue;
-    const prox = t.completo ? 0 : t.offset;
-    await sql`insert into operacoes.is_cursor (cnpj_id, dia_venda, proximo_offset, total, varreduras) values (${lj.loja}, ${t.dia}, ${prox}, ${t.total}, ${t.completo ? 1 : 0})
-      on conflict (cnpj_id, dia_venda) do update set proximo_offset = excluded.proximo_offset, total = excluded.total,
-        varreduras = operacoes.is_cursor.varreduras + excluded.varreduras, atualizado_em = now()`;
-    const status = t.erro ? 'erro' : t.completo ? 'ok' : 'parcial';
-    const erro = t.erro || (t.completo ? null : t.h429 ? 'Weesu: muitas requisições (429) — continua na próxima rodada' : 'em etapas — continua na próxima rodada');
-    await sql`update operacoes.is_coletas set fim = now(), status = ${status}, paginas = ${t.pags}, linhas = ${t.linhas}, total_api = ${t.total}, http_429 = ${t.h429}, erro = ${erro} where id = ${t.log}`;
-    res.push({ loja: lj.loja, dia: t.dia, status, paginas: t.pags, de: t.ini, ate: t.offset, total: t.total, linhas: t.linhas, erro });
-  }
-  // limpeza: itens com mais de 90 dias, log com mais de 30 e cursores velhos
-  await sql`delete from operacoes.is_itens where data_venda < current_date - 90`;
-  await sql`delete from operacoes.is_itens_full where data_venda < current_date - 90`;
-  await sql`delete from operacoes.is_coletas where inicio < now() - interval '30 days'`;
-  await sql`delete from operacoes.is_cursor where dia_venda < current_date - 40`;   // 40: o histórico (D-30) não pode ser buscado de novo
-  return { ok: true, segundos: Math.round((Date.now() - t0) / 1000), lojas: res };
-}
-// resumo por dia de coleta (de..ate) × coleta × loja × marketplace × forma; "aberto" = ainda não enviado (a API não diz a etapa do WMS)
-async function resumoIS(de: string | null, ate: string | null) {
-  const hoje = hojeBRT(), ini = ehDia(de) ? String(de) : hoje, fim = ehDia(ate) ? String(ate) : addDias(hoje, 2);
-  if (ini > fim) throw new Erro(400, 'Período inválido');
-  const grupo = sql`case when i.cod_status in (13, 15) then 'enviado' else 'aberto' end`;
-  const linhas = await sql`select i.dia_coleta::text as dia, i.seq_coleta as seq, i.cnpj_id as loja, coalesce(i.canal, '(sem canal)') as mkt, coalesce(i.forma, '(sem forma)') as forma,
-      i.canal_id, ${grupo} as grupo, count(distinct i.pedido)::int as pedidos, sum(i.quantidade)::float8 as pares, count(*)::int as itens
-    from operacoes.is_itens i where i.cod_status is distinct from 17 and i.dia_coleta between ${ini}::date and ${fim}::date
-    group by 1, 2, 3, 4, 5, 6, 7`;
-  // atrasados: coleta já passou (últimos 7 dias) e o pedido não foi enviado
-  const atrasados = await sql`select i.dia_coleta::text as dia, i.cnpj_id as loja, coalesce(i.canal, '(sem canal)') as mkt, coalesce(i.forma, '(sem forma)') as forma,
-      count(distinct i.pedido)::int as pedidos, sum(i.quantidade)::float8 as pares
-    from operacoes.is_itens i where i.cod_status is distinct from 17 and i.cod_status not in (13, 15) and i.dia_coleta >= ${addDias(hoje, -7)}::date and i.dia_coleta < ${hoje}::date
-    group by 1, 2, 3, 4 order by 1`;
-  // sem dia de coleta: forma sem vínculo com marketplace, ou marketplace sem janela (vendas dos últimos 7 dias)
-  const semRegra = await sql`select i.cnpj_id as loja, coalesce(i.canal, '(sem canal)') as mkt, coalesce(i.forma, '(sem forma)') as forma, i.canal_id,
-      count(distinct i.pedido)::int as pedidos, sum(i.quantidade)::float8 as pares
-    from operacoes.is_itens i where i.dia_coleta is null and i.cod_status is distinct from 17 and i.cod_status not in (13, 15) and i.data_venda >= ${addDias(hoje, -7)}::date
-    group by 1, 2, 3, 4 order by 5 desc`;
-  const coletas = await sql`select distinct on (c.cnpj_id) c.cnpj_id as loja, c.inicio, c.fim, c.status, c.linhas, c.erro, c.http_429,
-      k.proximo_offset, k.total, k.varreduras, (select max(fim) from operacoes.is_coletas x where x.cnpj_id = c.cnpj_id and x.status = 'ok' and x.dia_venda = ${hoje}::date) as ultima_completa
-    from operacoes.is_coletas c left join operacoes.is_cursor k on k.cnpj_id = c.cnpj_id and k.dia_venda = ${hoje}::date
-    where c.dia_venda = ${hoje}::date order by c.cnpj_id, c.id desc`;
-  const [q429] = await sql`select count(*) filter (where http_429 > 0)::int as com_429, count(*)::int as total from operacoes.is_coletas where inicio > now() - interval '24 hours'`;
-  const canais = await sql`select id, nome from operacoes.cross_canais order by ordem, nome`;
-  const janelas = await sql`select canal_id, cnpj_id, sequencia, dias, corte_dias, to_char(hora_corte, 'HH24:MI') as hora_corte, to_char(coleta_ini, 'HH24:MI') as coleta_ini,
-      to_char(coleta_fim, 'HH24:MI') as coleta_fim from operacoes.cross_janelas where ativo and vigente_de <= ${fim}::date and (vigente_ate is null or vigente_ate >= ${ini}::date)`;
-  const credenciais = Object.entries(LOJAS_WEESU).map(([loja, s]) => ({ loja, ok: !!Deno.env.get(s) }));
-  return { de: ini, ate: fim, hoje, agora: new Date().toISOString(), linhas, atrasados, sem_regra: semRegra, coletas, coletas_24h: q429, canais, janelas, credenciais };
-}
+// 17/12/2026: a busca de pedidos na API Weesu (Inteligência de Separação) e a tela saíram: a Weesu mudou a API e ela não é mais usada.
+// Os pedidos que já estavam em is_itens / is_itens_full continuam só como histórico (leitura).
+
 // ================= Ressuprimento - Cross: curva A/B na área de ressuprimento de cada loja =================
 // Estoque por endereço (Weesu stock/address, uma credencial por loja) + demanda dos pedidos (is_itens) →
 // o que levar para a área (Digos: Bloco 4) e o que devolver aos outros blocos. Estoque de uma loja nunca atende outra.
@@ -2580,22 +2433,6 @@ const normEndRS = (s: unknown) => String(s ?? '').toUpperCase().replace(/\s+/g, 
 // endereço está na área? prefixo casado por segmento: "BL4" pega AR2-BL4-RUA1-P6-A1, mas não BL40
 const escRegexRS = (s: string) => s.replace(/[.*+?^$()|[\]\\{}]/g, (c) => '\\' + c);
 const naAreaRS = (path: string, areas: string[]) => areas.some((a) => { const p = normEndRS(a); return !!p && new RegExp('(^|[-/])' + escRegexRS(p) + '($|[-/])').test(path); });
-async function getWeesuRS(cred: string, offset: number) {
-  const u = `${WEESU_API}${WEESU_ESTOQUE}?limit=${LIMITE_RS}&offset=${offset}&format=json`;
-  const auth = 'Basic ' + btoa(String.fromCharCode(...new TextEncoder().encode(cred)));
-  for (let tent = 0; tent < 2; tent++) {
-    let r: Response;
-    try { r = await fetch(u, { headers: { Authorization: auth, Accept: 'application/json' }, signal: AbortSignal.timeout(60e3) }); }
-    catch (e) { if (tent) return { status: 0, erro: `sem resposta da Weesu (${(e as Error).name})` }; await dormirIS(2000); continue; }
-    if (r.status === 429) return { status: 429 };
-    if (r.status >= 500 && !tent) { await dormirIS(3000); continue; }
-    if (!r.ok) return { status: r.status, erro: `Weesu respondeu ${r.status}${r.status === 401 ? ' (credencial recusada)' : ''} em ${new Date().toISOString()} · ${new URL(u).pathname}${await detalheWeesu(r)}` };
-    const j = await r.json().catch(() => null) as { paging?: { total?: number }; data?: Record<string, unknown>[] } | null;
-    if (!j || !Array.isArray(j.data)) return { status: r.status, erro: 'resposta da Weesu em formato inesperado' };
-    return { status: 200, total: j.paging?.total ?? null, data: j.data };
-  }
-  return { status: 0, erro: 'sem resposta da Weesu' };
-}
 async function gravarLinhasRS(syncId: number, loja: string, L: { cod_endereco?: unknown; path_endereco: unknown; armazem?: unknown; cod_variacao?: unknown; sku: unknown; gtin?: unknown; estq_fisico: unknown; produto?: unknown }[]) {
   const num = (v: unknown) => { const n = Number(v); return Number.isFinite(n) ? n : null; };
   const rows = L.map((r) => ({ sync_id: syncId, cnpj_id: loja, cod_endereco: num(r.cod_endereco), path_endereco: normEndRS(r.path_endereco).slice(0, 80),
@@ -2632,69 +2469,7 @@ async function concluirSyncRS(syncId: number, loja: string) {
     return true;
   });
 }
-// Uma rodada (≈ 115 s), no mesmo ritmo da coleta de pedidos: 1 página por loja a cada 30 s, alternando as lojas.
-// agendada: continua a que está em andamento; com iniciar (madrugada), começa uma nova se a loja não tem uma completa iniciada hoje.
-// manual: começa uma nova (descarta a pela metade) — a anterior completa continua valendo até a nova terminar.
-// 09/12/2026: o estoque por endereço passou a vir só do robô do Seenc (relatório "Estoque alocado por variação e posição",
-// GitHub Actions, 2x por dia) + upload manual do mesmo arquivo. A API Weesu (wms/variations/stock/address) ficou desligada:
-// estava com 502 desde 02/12 e o Douglas decidiu não depender dela para o estoque. Para religar, troque para true.
-const ESTOQUE_VIA_API = false;
-async function coletarEstoqueRS(lojasPedidas: string[], origem: 'manual' | 'agendada', por: string | null, iniciar = true) {
-  if (!ESTOQUE_VIA_API) {
-    await sql`delete from operacoes.rs_sync where status in ('erro', 'descartada', 'parcial', 'rodando') and origem <> 'arquivo'`;
-    return { ok: true, pulou: 'O estoque pela API Weesu está desligado: quem atualiza é o robô do Seenc (≈ 6h e 12h) ou o arquivo "Estoque alocado por posição".' };
-  }
-  const [rod] = await sql`select id from operacoes.rs_sync where status = 'rodando' and atualizado_em > now() - interval '3 minutes' limit 1`;
-  if (rod) return { ok: true, pulou: 'já existe uma atualização em andamento — aguarde 2 minutos' };
-  await sql`delete from operacoes.rs_sync where status in ('erro', 'descartada') and inicio < now() - interval '2 days'`;
-  const t0 = Date.now(), hoje = hojeBRT(), res: Record<string, unknown>[] = [];
-  type T = { loja: string; cred: string; id: number; ini: number; offset: number; total: number | null; pags: number; linhas: number; h429: number; seguidos: number; fim: boolean; completo: boolean; erro: string | null };
-  const ts: T[] = [];
-  for (const loja of lojasPedidas) {
-    const cred = Deno.env.get(LOJAS_WEESU[loja] || ''); if (!cred) { res.push({ loja, status: 'sem_credencial' }); continue; }
-    let [s] = await sql`select id, proximo_offset, total from operacoes.rs_sync where cnpj_id = ${loja} and origem <> 'arquivo' and status in ('parcial', 'rodando') order by id desc limit 1`;
-    if (origem === 'agendada' && !s) {
-      if (!iniciar) continue;   // durante o dia só continua o que já começou
-      const [feita] = await sql`select 1 from operacoes.rs_sync where cnpj_id = ${loja} and status = 'ok' and (inicio - interval '3 hours')::date = ${hoje}::date limit 1`;
-      if (feita) continue;
-    }
-    if (origem === 'manual' || !s) {
-      await sql`update operacoes.rs_sync set status = 'descartada', fim = now() where cnpj_id = ${loja} and status in ('parcial', 'rodando')`;
-      await sql`delete from operacoes.rs_estoque e using operacoes.rs_sync s where e.sync_id = s.id and s.cnpj_id = ${loja} and s.status = 'descartada'`;
-      [s] = await sql`insert into operacoes.rs_sync (cnpj_id, origem, por) values (${loja}, ${origem}, ${por}) returning id, proximo_offset, total`;
-    }
-    await sql`update operacoes.rs_sync set status = 'rodando', atualizado_em = now() where id = ${s.id}`;
-    ts.push({ loja, cred, id: Number(s.id), ini: s.proximo_offset || 0, offset: s.proximo_offset || 0, total: s.total ?? null, pags: 0, linhas: 0, h429: 0, seguidos: 0, fim: false, completo: false, erro: null });
-  }
-  while (Date.now() - t0 < ORCAMENTO_IS) {
-    const tR = Date.now(); let fez = false;
-    for (const t of ts) {
-      if (t.fim || Date.now() - t0 >= ORCAMENTO_IS) continue;
-      const p = await getWeesuRS(t.cred, t.offset); fez = true;
-      if (p.status === 429) { t.h429++; if (++t.seguidos >= 2) t.fim = true; continue; }
-      t.seguidos = 0;
-      if (p.erro) { t.erro = p.erro; t.fim = true; continue; }
-      t.pags++; t.total = p.total ?? t.total;
-      const d = p.data || []; t.linhas += await gravarLinhasRS(t.id, t.loja, d as never); t.offset += d.length;
-      await sql`update operacoes.rs_sync set atualizado_em = now() where id = ${t.id}`;
-      if (!d.length || (t.total != null ? t.offset >= t.total : d.length < LIMITE_RS)) { t.fim = true; t.completo = true; }
-    }
-    if (!fez) break;
-    const espera = INTERVALO_IS - (Date.now() - tR);
-    if (Date.now() - t0 + Math.max(0, espera) >= ORCAMENTO_IS) break;
-    if (espera > 0) await dormirIS(espera);
-  }
-  for (const t of ts) {
-    await sql`update operacoes.rs_sync set proximo_offset = ${t.offset}, total = ${t.total}, paginas = paginas + ${t.pags}, linhas = linhas + ${t.linhas},
-      http_429 = http_429 + ${t.h429}, status = ${t.erro ? 'erro' : 'parcial'}, erro = ${t.erro || (t.completo ? null : t.h429 ? 'Weesu: muitas requisições (429) — continua na próxima rodada' : 'em etapas — continua na próxima rodada')},
-      atualizado_em = now() where id = ${t.id}`;
-    let valeu = true;
-    if (t.completo && !t.erro) valeu = await concluirSyncRS(t.id, t.loja);
-    res.push({ loja: t.loja, status: t.erro ? 'erro' : t.completo ? (valeu ? 'ok' : 'descartada') : 'parcial', de: t.ini, ate: t.offset, total: t.total, erro: t.erro });
-  }
-  return { ok: true, segundos: Math.round((Date.now() - t0) / 1000), lojas: res };
-}
-// arquivo do Seenc (plano B): o portal lê o CSV e manda em partes; no "fim" ele passa a valer
+// 17/12/2026: o estoque pela API Weesu (stock/address) saiu: quem atualiza é o robô do Seenc ou o arquivo "Estoque alocado por posição".
 async function cargaArquivoRS(eu: Usuario, b: any) {
   const loja = String(b.cnpj_id || ''); if (!LOJAS_WEESU[loja]) throw new Erro(400, 'Loja inválida');
   const linhas = Array.isArray(b.linhas) ? b.linhas.slice(0, 5000) : [];
@@ -3099,7 +2874,7 @@ async function calcularRS(loja: string, diasQ: number | null, baseQ: string | nu
   };
   const [fd] = await sql`select min(data_venda)::text as d from operacoes.is_itens_full where cnpj_id = ${loja}`;
   return { loja, hoje, dias, janelas, historico, full: fullInfo, full_desde: fd?.d || null, api_desde: apiIni?.d || null, base_salva: ['auto', 'mix'].includes(cfg.base_curva) ? 'sep' : cfg.base_curva, base_info: baseInfo, estoque_info: estoqueInfo, carteira_info: carteiraInfo, pedidos_api_em: ultApi?.em || null, dias_com_dado: cob?.dias_com_dado || 0, base, mes_base: mesBase, meses_seenc: meses, dias_base: diasDado, primeiro_dia: cob?.primeiro || null, config: cfg, estoque: sync || null, atualizando: pend || null,
-    credencial: !!Deno.env.get(LOJAS_WEESU[loja]), kpi, ocupacao: ocup, linhas: L.filter((x) => x.curva !== 'S' || x.na_area > 0 || x.repor > 0 || x.sem_saldo > 0).map(({ area_pos: _a, ...x }) => x) };
+    credencial: false, kpi, ocupacao: ocup, linhas: L.filter((x) => x.curva !== 'S' || x.na_area > 0 || x.repor > 0 || x.sem_saldo > 0).map(({ area_pos: _a, ...x }) => x) };
 }
 
 // ================= Gestão - Insumos (Logística) =================
@@ -3357,7 +3132,7 @@ async function syncsEST(lojas: string[]) {
 async function nomesEST(skus: string[]) {
   if (!skus.length) return new Map<string, string>();
   const N = await sql`select distinct on (sku) sku, produto from (
-      select sku, produto, 1 as o from operacoes.is_itens where sku = any(${skus}::text[]) and produto is not null
+      select sku, nome as produto, 1 as o from operacoes.cad_produtos where sku = any(${skus}::text[]) and nome is not null
       union all select sku, produto, 2 from operacoes.rs_vendas where sku = any(${skus}::text[]) and produto is not null) t order by sku, o`;
   return new Map((N as any[]).map((n) => [n.sku, n.produto]));
 }
@@ -3408,7 +3183,7 @@ async function visaoEST(lojaQ: unknown) {
 async function buscaEST(lojaQ: unknown, qRaw: unknown) {
   const q = String(qRaw || '').trim().toUpperCase(); if (q.length < 3) throw new Erro(400, 'Digite pelo menos 3 caracteres (SKU, EAN, nome ou endereço)');
   const lojas = lojasEST(lojaQ), ids = (await syncsEST(lojas)).map((x) => Number(x.id)); if (!ids.length) return { linhas: [] };
-  const porNome = await sql`select sku from (select sku, produto from operacoes.rs_vendas union select sku, produto from operacoes.is_itens where data_venda >= current_date - 90) t
+  const porNome = await sql`select sku from (select sku, produto from operacoes.rs_vendas union select sku, nome from operacoes.cad_produtos) t
     where upper(produto) like ${'%' + q + '%'} group by sku limit 500`;
   const L = await sql`select s.cnpj_id as loja, e.path_endereco as pos, e.sku, max(e.gtin) as gtin, max(e.produto) as produto, sum(e.estq_fisico)::float as q
     from operacoes.rs_estoque e join operacoes.rs_sync s on s.id = e.sync_id
@@ -3472,7 +3247,7 @@ async function listarTR(dias: number, de: string | null, ate: string | null) {
         order by t.solic_feito_em desc limit 2000`;
   const [pessoas, cnpjs, motivos] = await Promise.all([
     sql`select nome from operacoes.usuarios_portal where ativo union
-        select distinct initcap(lower(btrim(usuario))) from operacoes.perf_dia where dia >= current_date - 60 and btrim(usuario) <> '' order by 1`,
+        select distinct initcap(lower(btrim(operador))) from operacoes.seenc_acoes where dia >= current_date - 60 and btrim(coalesce(operador, '')) <> '' order by 1`,
     sql`select id from operacoes.cnpjs where ativo order by id`,
     sql`select motivo, count(*)::int as n from operacoes.transferencias group by 1 order by 2 desc limit 15`]);
   return { hoje: hojeBRT(), transferencias: L, pessoas: (pessoas as any[]).map((x) => x.nome).filter(Boolean), cnpjs: (cnpjs as any[]).map((c) => c.id),
@@ -3705,12 +3480,13 @@ async function itensEAN(lojaQ: unknown, filtroQ: unknown, qRaw: unknown, limiteQ
   const q = String(qRaw || '').trim().toUpperCase().slice(0, 80), lim = Math.min(60000, Math.max(1, Number(limiteQ) || 500));
   const L = await sql`with s as (select distinct on (cnpj_id) id, cnpj_id from operacoes.rs_sync where status = 'ok' order by cnpj_id, id desc),
       est as (select e.cnpj_id, upper(e.sku) as sku, sum(e.estq_fisico)::float as q from operacoes.rs_estoque e join s on s.id = e.sync_id group by 1, 2),
+      el as (select sku, jsonb_object_agg(cnpj_id, q) as est_lojas from est where q <> 0 group by 1),
       gl as (select cnpj_id, gtin, count(*)::int as n from operacoes.cad_produtos where gtin is not null and ativo is not false group by 1, 2),
       gt as (select gtin, count(distinct sku)::int as n from operacoes.cad_produtos where gtin is not null and ativo is not false group by 1),
       b as (select c.cnpj_id as loja, c.sku, c.gtin, c.modelo, c.nome, c.marca, c.tipo, est.q as estoque, coalesce(gl.n, 0) as skus_ean_loja, coalesce(gt.n, 0) as skus_ean,
-          c.sku_pai, c.cor, c.tamanho, c.referencia, c.ativo, c.imagem, c.categoria, c.grupo, c.departamento, c.fornecedor, c.genero, c.id_weesu,
+          c.sku_pai, c.cor, c.tamanho, c.referencia, c.ativo, c.imagem, c.categoria, c.grupo, c.departamento, c.fornecedor, c.genero, c.id_weesu, el.est_lojas,
           ${comCusto ? sql`c.custo::float8` : sql`null::float8`} as custo, ${comCusto ? sql`c.preco::float8` : sql`null::float8`} as preco, ${lim > 500 ? sql`c.dados` : sql`null::jsonb`} as dados
-        from operacoes.cad_produtos c left join est on est.cnpj_id = c.cnpj_id and est.sku = c.sku
+        from operacoes.cad_produtos c left join est on est.cnpj_id = c.cnpj_id and est.sku = c.sku left join el on el.sku = c.sku
         left join gl on gl.cnpj_id = c.cnpj_id and gl.gtin = c.gtin left join gt on gt.gtin = c.gtin
         where (${loja} = '' or c.cnpj_id = ${loja})
           and (${q} = '' or c.sku like ${'%' + q + '%'} or c.gtin = ${q} or upper(coalesce(c.modelo, '')) like ${q + '%'} or upper(coalesce(c.sku_pai, '')) like ${q + '%'} or upper(coalesce(c.nome, '')) like ${'%' + q + '%'})
@@ -4206,13 +3982,13 @@ async function estoqueVF(loja: string, qRaw: string) {
   const [cfg] = await sql`select areas from operacoes.rs_config where cnpj_id = ${loja}`;
   const areas = (cfg?.areas || []) as string[];
   const porNome = await sql`select sku from (select sku, produto from operacoes.rs_vendas where cnpj_id = ${loja}
-      union select sku, produto from operacoes.is_itens where cnpj_id = ${loja} and data_venda >= current_date - 90) t where upper(produto) like ${'%' + q + '%'} group by sku limit 400`;
+      union select sku, nome from operacoes.cad_produtos where cnpj_id = ${loja}) t where upper(produto) like ${'%' + q + '%'} group by sku limit 400`;
   const L = await sql`select sku, path_endereco as pos, sum(estq_fisico)::float as q, max(produto) as produto from operacoes.rs_estoque
       where sync_id = ${sync.id} and (sku like ${q + '%'} or sku like ${'%-' + q + '%'} or upper(coalesce(produto, '')) like ${'%' + q + '%'} or sku = any(${porNome.map((r: any) => r.sku)}::text[]))
       group by 1, 2 limit 1500`;
   const skus = [...new Set((L as any[]).map((l) => l.sku))];
   const nomes = skus.length ? await sql`select distinct on (sku) sku, produto, cor, tamanho from (
-      select sku, produto, cor, tamanho, 1 as o from operacoes.is_itens where cnpj_id = ${loja} and sku = any(${skus}::text[])
+      select sku, nome as produto, cor, tamanho, 1 as o from operacoes.cad_produtos where cnpj_id = ${loja} and sku = any(${skus}::text[])
       union all select sku, produto, null, null, 2 from operacoes.rs_vendas where cnpj_id = ${loja} and sku = any(${skus}::text[])) t order by sku, o` : [];
   const nm = new Map((nomes as any[]).map((n) => [n.sku, n]));
   // já prometido em pedidos de funcionário ainda não separados (mesma loja, SKU e endereço)
@@ -4531,7 +4307,7 @@ async function listarMkt(dias: number, de: string | null, ate: string | null) {
     union select nome from operacoes.usuarios_portal where ativo and perfil = 'marketing' order by 1`;
   const cnpjs = await sql`select id from operacoes.cnpjs where ativo order by id`;
   // operadores do galpão (para "quem separou" / "quem realocou"): usuários do WMS ativos nos últimos 60 dias
-  const ops = await sql`select distinct initcap(lower(btrim(usuario))) as nome from operacoes.perf_dia where dia >= current_date - 60 and btrim(usuario) <> '' order by 1`;
+  const ops = await sql`select distinct initcap(lower(btrim(operador))) as nome from operacoes.seenc_acoes where dia >= current_date - 60 and btrim(coalesce(operador, '')) <> '' order by 1`;
   // pares apontados sem estoque (último apontamento por loja + SKU + cor + nº, 12 meses): base do alerta ao pedir de novo
   const semEstoque = await sql`select distinct on (i.cnpj_id, upper(i.produto), upper(coalesce(i.cor, '')), coalesce(i.tamanho, ''))
       i.cnpj_id, i.produto, i.cor, i.tamanho, i.sem_estoque_em, i.solicitacao_id::text as solicitacao_id
@@ -5663,10 +5439,7 @@ async function listarMarketplaces() {
            (select max(x.data)::text from operacoes.cross_coletas x where x.canal_id = c.id) as ultima
     from operacoes.cross_canais c order by c.ativo desc, c.ordem, c.nome`;
   const lojas = await sql`select id, nome from operacoes.cnpjs where ativo order by (id <> 'DIGOS'), nome`;
-  // formas de entrega que a API Weesu mandou nos últimos 30 dias (para vincular a um marketplace)
-  const formas = await sql`select forma, max(canal) as canal, count(distinct pedido)::int as pedidos, bool_or(canal_id is null) as sem_vinculo
-    from operacoes.is_itens where data_venda >= current_date - 30 and forma is not null group by forma order by 3 desc`;
-  return { marketplaces, lojas, formas_api: formas };
+  return { marketplaces, lojas, formas_api: [] };   // 17/12: as formas de entrega da API Weesu só serviam à Inteligência de Separação (saiu)
 }
 // excluir só quando nunca foi usado; com coletas, o caminho é desativar (o histórico precisa do nome)
 async function excluirMarketplace(eu: Usuario, id: string) {
@@ -6234,200 +6007,9 @@ Deno.serve(async (req) => {
       if (rota === '/seenc/carga/fim') return json(await fimCargaSeenc(eu, corpo));
       if (rota === '/seenc/carga/excluir') return json(await excluirCargaSeenc(eu, corpo));
     }
-    if (rota === '/separacao' && req.method === 'GET') {
-      await usuarioDaRequisicao(req, 'separacao', 'ver');
-      return json(await resumoIS(url.searchParams.get('de'), url.searchParams.get('ate')));
-    }
-    if (rota === '/separacao/coletar' && req.method === 'POST') {
-      // agendada (pg_cron, com o segredo) ou manual pela tela (quem pode editar; só as vendas de hoje)
-      const seg = Deno.env.get('OPERACOES_CRON_SECRET'), hdr = req.headers.get('x-cron-secret');
-      if (seg && hdr && hdr === seg) {
-        const corpo = await req.json().catch(() => ({}));
-        const dias = (Array.isArray(corpo.dias) ? corpo.dias : [0]).map(Number).filter((n: number) => Number.isInteger(n) && n >= 0 && n <= 35).slice(0, 35);
-        return json(await coletarIS(dias.length ? dias : [0], 'agendada'));
-      }
-      await usuarioDaRequisicao(req, 'separacao', 'editar');
-      return json(await coletarIS([0], 'manual'));
-    }
-    if (rota === '/vendafunc' && req.method === 'GET') {
-      const eu = await usuarioDaRequisicao(req);
-      if (ORDEM_NIVEL[eu.permissoes.vendafunc || 'nenhum'] < 1 && ORDEM_NIVEL[eu.permissoes.vendafunc_fin || 'nenhum'] < 1) throw new Erro(403, 'Seu acesso não inclui esta área');
-      return json(await listarVF(eu, Math.min(365, Math.max(1, Number(url.searchParams.get('dias')) || 30))));
-    }
-    if (rota === '/vendafunc/estoque' && req.method === 'GET') {
-      await usuarioDaRequisicao(req, 'vendafunc', 'gerir');
-      return json(await estoqueVF(String(url.searchParams.get('loja') || ''), String(url.searchParams.get('q') || '')));
-    }
-    if (rota === '/vendafunc/salvar' && req.method === 'POST') {
-      const eu = await usuarioDaRequisicao(req, 'vendafunc', 'gerir');
-      return json(await salvarVF(eu, await req.json().catch(() => ({}))));
-    }
-    if (rota === '/vendafunc/status' && req.method === 'POST') {
-      const eu = await usuarioDaRequisicao(req, 'vendafunc', 'editar');
-      return json(await statusVF(eu, await req.json().catch(() => ({}))));
-    }
-    if (rota === '/vendafunc/financeiro' && req.method === 'GET') {
-      await usuarioDaRequisicao(req, 'vendafunc_fin', 'ver');
-      const de = ehDia(url.searchParams.get('de')) ? String(url.searchParams.get('de')) : addDias(hojeBRT(), -30);
-      const ate = ehDia(url.searchParams.get('ate')) ? String(url.searchParams.get('ate')) : addDias(hojeBRT(), 30);
-      return json(await financeiroVF(de, ate));
-    }
-    if (rota === '/insumos' && req.method === 'GET') {
-      await usuarioDaRequisicao(req, 'insumos', 'ver');
-      return json(await listarIns());
-    }
-    if (rota === '/insumos/item' && req.method === 'GET') {
-      await usuarioDaRequisicao(req, 'insumos', 'ver');
-      return json(await itemGetIns(url.searchParams.get('id'), url.searchParams.get('codigo')));
-    }
-    if (rota === '/insumos/item' && req.method === 'POST') {
-      const eu = await usuarioDaRequisicao(req, 'insumos', 'gerir');
-      return json(await salvarItemIns(eu, await req.json().catch(() => ({}))));
-    }
-    if (rota === '/insumos/mov' && req.method === 'POST') {
-      const eu = await usuarioDaRequisicao(req, 'insumos', 'editar');
-      return json(await lancarIns(eu, await req.json().catch(() => ({}))));
-    }
-    if (rota === '/insumos/nf' && req.method === 'POST') {
-      const eu = await usuarioDaRequisicao(req, 'insumos', 'editar');
-      return json(await lancarNfIns(eu, await req.json().catch(() => ({}))));
-    }
-    if ((rota === '/insumos/mov/excluir' || rota === '/insumos/desfazer') && req.method === 'POST') {
-      const eu = await usuarioDaRequisicao(req, 'insumos', 'gerir');
-      return json(await excluirMovIns(eu, await req.json().catch(() => ({}))));
-    }
-    if (rota === '/insumos/mov/editar' && req.method === 'POST') {
-      const eu = await usuarioDaRequisicao(req, 'insumos', 'gerir');
-      return json(await editarMovIns(eu, await req.json().catch(() => ({}))));
-    }
-    if (rota === '/insumos/nf' && req.method === 'GET') {
-      await usuarioDaRequisicao(req, 'insumos', 'ver');
-      return json(await nfGetIns(url.searchParams.get('nf'), url.searchParams.get('fornecedor')));
-    }
-    if (rota === '/insumos/nf/editar' && req.method === 'POST') {
-      const eu = await usuarioDaRequisicao(req, 'insumos', 'gerir');
-      return json(await editarNfIns(eu, await req.json().catch(() => ({}))));
-    }
-    if (rota === '/insumos/movs' && req.method === 'GET') {
-      await usuarioDaRequisicao(req, 'insumos', 'ver');
-      const h = hojeBRT(), d = (v: string | null, p: string) => ehDia(v) ? String(v) : p;
-      const de = d(url.searchParams.get('de'), addDias(h, -30)), ate = d(url.searchParams.get('ate'), h);
-      if (de > ate) throw new Erro(400, 'Período inválido');
-      const tp = url.searchParams.get('tipo'); return json(await movsIns(de, ate, ['entrada', 'saida', 'inventario'].includes(String(tp)) ? String(tp) : null));
-    }
-    if (rota === '/estoque' && req.method === 'GET') {
-      await usuarioDaRequisicao(req, 'estoque', 'ver');
-      return json(await visaoEST(url.searchParams.get('loja')));
-    }
-    if (rota === '/estoque/rastreio' && req.method === 'GET') {
-      const eu = await usuarioDaRequisicao(req, 'estoque', 'ver');
-      return json(await rastreioEST(url.searchParams, pode(eu, 'estoque', 'editar') || pode(eu, 'pessoas', 'editar')));
-    }
-    if (rota === '/estoque/avaliacao' && req.method === 'GET') {
-      await usuarioDaRequisicao(req, 'estoque', 'ver');
-      return json(await cacheProd(`aval|${url.searchParams.toString()}`, 5 * 60e3, () => avaliacaoEST(url.searchParams)));
-    }
-    if (rota === '/estoque/avaliacao/pai' && req.method === 'GET') {
-      await usuarioDaRequisicao(req, 'estoque', 'ver');
-      return json(await avaliacaoPaiEST(url.searchParams));
-    }
-    if (rota === '/estoque/busca' && req.method === 'GET') {
-      await usuarioDaRequisicao(req, 'estoque', 'ver');
-      return json(await buscaEST(url.searchParams.get('loja'), url.searchParams.get('q')));
-    }
-    if (rota === '/estoque/enderecos' && req.method === 'POST') {
-      await usuarioDaRequisicao(req, 'estoque', 'ver');
-      return json(await enderecosEST(await req.json().catch(() => ({}))));
-    }
-    if (rota === '/estoque/mapa' && req.method === 'GET') {
-      await usuarioDaRequisicao(req, 'estoque', 'ver');
-      return json(await mapaEST(url.searchParams.get('bloco') || '1', url.searchParams.get('full') === '1'));
-    }
-    if (rota === '/estoque/bloqueio' && req.method === 'POST') {
-      const eu = await usuarioDaRequisicao(req, 'estoque', 'editar');
-      return json(await bloqueioEST(eu, await req.json().catch(() => ({}))));
-    }
-    if (rota === '/estoque/bloqueio/liberar' && req.method === 'POST') {
-      const eu = await usuarioDaRequisicao(req, 'estoque', 'editar');
-      return json(await desbloqueioEST(eu, await req.json().catch(() => ({}))));
-    }
-    if (rota === '/estoque/marca' && req.method === 'POST') {
-      const eu = await usuarioDaRequisicao(req, 'estoque', 'editar');
-      return json(await marcaEST(eu, await req.json().catch(() => ({}))));
-    }
-    if (rota === '/estoque/capacidade' && req.method === 'POST') {
-      const eu = await usuarioDaRequisicao(req, 'estoque', 'editar');
-      return json(await capEST(eu, await req.json().catch(() => ({}))));
-    }
-    if (rota === '/estoque/inventarios' && req.method === 'GET') {
-      await usuarioDaRequisicao(req, 'estoque', 'ver');
-      const h = hojeBRT(), d = (v: string | null, p: string) => ehDia(v) ? String(v) : p;
-      const de = d(url.searchParams.get('de'), addDias(h, -30)), ate = d(url.searchParams.get('ate'), h);
-      if (de > ate) throw new Erro(400, 'Período inválido');
-      return json(await inventariosEST(de, ate));
-    }
-    if (rota === '/estoque/inventario/editar' && req.method === 'POST') {
-      const eu = await usuarioDaRequisicao(req, 'estoque', 'editar');
-      return json(await editarInventarioEST(eu, await req.json().catch(() => ({}))));
-    }
-    if (rota === '/estoque/inventario/excluir' && req.method === 'POST') {
-      const eu = await usuarioDaRequisicao(req, 'estoque', 'editar');
-      return json(await excluirInventarioEST(eu, await req.json().catch(() => ({}))));
-    }
-    if (rota === '/estoque/inventario/itens' && req.method === 'POST') {
-      await usuarioDaRequisicao(req, 'estoque', 'ver');
-      return json(await itensInventarioEST(await req.json().catch(() => ({}))));
-    }
-    if (rota === '/estoque/inventario/importar-seenc' && req.method === 'POST') {
-      const eu = await usuarioDaRequisicao(req, 'estoque', 'editar'), b = await req.json().catch(() => ({})) as Record<string, unknown>, h = hojeBRT();
-      const de = ehDia(b.de) ? String(b.de) : addDias(h, -30), ate = ehDia(b.ate) ? String(b.ate) : h;
-      if (de > ate || difDias(de, ate) > 92) throw new Erro(400, 'Período inválido (até 93 dias)');
-      return json(await importarInvSeencEST(de, ate, eu.login));
-    }
-    if (rota === '/estoque/inventario' && req.method === 'POST') {
-      const eu = await usuarioDaRequisicao(req, 'estoque', 'editar');
-      return json(await inventarioEST(eu, await req.json().catch(() => ({}))));
-    }
-    if (rota === '/vendafunc/resumo' && req.method === 'GET') {
-      await usuarioDaRequisicao(req, 'vendafunc_fin', 'ver');
-      const mes = (v: string | null, d: string) => /^\d{4}-(0[1-9]|1[0-2])$/.test(String(v || '')) ? String(v) : d;
-      const h = hojeBRT(), ate = mes(url.searchParams.get('ate'), h.slice(0, 7)), de = mes(url.searchParams.get('de'), addDias(h.slice(0, 7) + '-01', -150).slice(0, 7));
-      if (de > ate) throw new Erro(400, 'O mês inicial é depois do final');
-      return json(await resumoVF(de, ate));
-    }
-    if (rota === '/vendafunc/nf' && req.method === 'POST') {
-      const eu = await usuarioDaRequisicao(req);
-      return json(await nfVF(eu, await req.json().catch(() => ({}))));
-    }
-    if (rota === '/vendafunc/legado' && req.method === 'GET') {
-      await usuarioDaRequisicao(req, 'vendafunc_fin', 'ver');
-      return json(await legadoGetVF(Number(url.searchParams.get('id'))));
-    }
-    if (rota === '/vendafunc/legado/editar' && req.method === 'POST') {
-      const eu = await usuarioDaRequisicao(req, 'vendafunc_fin', 'editar');
-      return json(await legadoEditarVF(eu, await req.json().catch(() => ({}))));
-    }
-    if (rota === '/vendafunc/legado' && req.method === 'POST') {
-      const eu = await usuarioDaRequisicao(req, 'vendafunc_fin', 'editar');
-      return json(await legadoVF(eu, await req.json().catch(() => ({}))));
-    }
-    if (rota === '/vendafunc/baixa' && req.method === 'POST') {
-      const eu = await usuarioDaRequisicao(req, 'vendafunc_fin', 'editar');
-      return json(await baixaVF(eu, await req.json().catch(() => ({}))));
-    }
     if (rota === '/ressuprimento' && req.method === 'GET') {
       await usuarioDaRequisicao(req, 'ressuprimento', 'ver');
       return json(await calcularRS(String(url.searchParams.get('loja') || 'DIGOS'), Number(url.searchParams.get('dias')) || null, url.searchParams.get('base'), url.searchParams.get('full') === '1'));
-    }
-    if (rota === '/ressuprimento/estoque' && req.method === 'POST') {
-      // agendada (pg_cron, com o segredo: todas as lojas) ou manual pela tela (quem pode editar; a loja escolhida)
-      const seg = Deno.env.get('OPERACOES_CRON_SECRET'), hdr = req.headers.get('x-cron-secret');
-      if (seg && hdr && hdr === seg) { const c = await req.json().catch(() => ({})); return json(await coletarEstoqueRS(Object.keys(LOJAS_WEESU), 'agendada', null, !!c.iniciar)); }
-      const eu = await usuarioComAlguma(req, [['estoque', 'editar'], ['ressuprimento', 'editar']]);
-      const b = await req.json().catch(() => ({}));
-      const lojas = (Array.isArray(b.lojas) ? b.lojas : [b.cnpj_id]).map(String).filter((l: string) => LOJAS_WEESU[l]);
-      if (!lojas.length) throw new Erro(400, 'Escolha a loja');
-      return json(await coletarEstoqueRS(lojas, 'manual', eu.login));
     }
     // ---- Pesquisa EAN
     if (rota === '/ean/busca' && req.method === 'GET') {
