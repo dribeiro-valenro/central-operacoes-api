@@ -3659,11 +3659,21 @@ async function subirCadastroEAN(eu: Usuario, b: Record<string, unknown>) {
   if (L.length > 80000) throw new Erro(400, 'Planilha grande demais (máx. 80 mil linhas)');
   const txt = (v: unknown, n: number) => { const x = String(v ?? '').trim().replace(/\s+/g, ' ').slice(0, n); return x || null; };
   const M = new Map<string, any>();
+  const num = (v: unknown) => { if (v == null || v === '') return null; const n = Number(String(v).replace(/\s/g, '').replace(',', '.')); return Number.isFinite(n) ? n : null; };
+  const bool = (v: unknown) => { const t = String(v ?? '').trim().toLowerCase(); return t === 'sim' || t === 'true' ? true : t === 'não' || t === 'nao' || t === 'false' ? false : null; };
   for (const x of L as any[]) {
     const sku = codEAN(x.sku); if (!sku) continue;
     const g = String(x.gtin ?? '').replace(/\D/g, ''), gtin = g.length >= 8 && g.length <= 14 && !/^0+$/.test(g) ? g : null;
-    const q = Number(String(x.estq ?? '').replace(',', '.'));
-    M.set(sku, { cnpj_id: loja, sku, gtin, nome: txt(x.nome, 200), marca: txt(x.marca, 60), modelo: txt(x.modelo, 80), tipo: txt(x.tipo, 40), estq_fisico: Number.isFinite(q) ? q : null });
+    const q = num(x.estq), ativo = bool(x.ativo);
+    const img = String(x.imagem ?? '').split(';').map((u) => u.trim()).find((u) => /^https:\/\/[^\s"'<>]+$/i.test(u)) || null;
+    const dados = x.dados && typeof x.dados === 'object' ? Object.fromEntries(Object.entries(x.dados as Record<string, unknown>).slice(0, 60).map(([k, v]) => [String(k).slice(0, 60), v == null ? null : String(v).slice(0, 600)])) : null;
+    const novo = { cnpj_id: loja, sku, gtin, nome: txt(x.nome, 200), marca: txt(x.marca, 60), modelo: txt(x.modelo, 80), tipo: txt(x.tipo, 40), estq_fisico: q,
+      sku_pai: txt(x.sku_pai, 80), cor: txt(x.cor, 60), tamanho: txt(x.tamanho, 30), referencia: txt(x.referencia, 120), ativo, imagem: img ? img.slice(0, 500) : null,
+      categoria: txt(x.categoria, 200), grupo: txt(x.grupo, 60), departamento: txt(x.departamento, 60), fornecedor: txt(x.fornecedor, 120), genero: txt(x.genero, 20),
+      custo: num(x.custo), preco: num(x.preco), id_weesu: txt(x.id_weesu, 30), dados };
+    // o mesmo SKU pode vir duas vezes (variação antiga inativa + a ativa): fica a ATIVA
+    const ja = M.get(sku); if (ja && ja.ativo !== false && ativo === false) continue;
+    M.set(sku, novo);
   }
   const rows = [...M.values()]; if (!rows.length && !b.fim) throw new Erro(400, 'Nenhum SKU válido na planilha');
   // 15/12: vem em partes (parte 0 apaga o cadastro da loja; as seguintes somam; a última fecha a carga). Sem "parte" = arquivo inteiro de uma vez.
@@ -3671,8 +3681,14 @@ async function subirCadastroEAN(eu: Usuario, b: Record<string, unknown>) {
   await sql.begin(async (tx) => {
     if (parte === 0) await tx`delete from operacoes.cad_produtos where cnpj_id = ${loja}`;
     for (let i = 0; i < rows.length; i += 2000)
-      await tx`insert into operacoes.cad_produtos ${tx(rows.slice(i, i + 2000) as never, 'cnpj_id', 'sku', 'gtin', 'nome', 'marca', 'modelo', 'tipo', 'estq_fisico')}
-        on conflict (cnpj_id, sku) do update set gtin = excluded.gtin, nome = excluded.nome, marca = excluded.marca, modelo = excluded.modelo, tipo = excluded.tipo, estq_fisico = excluded.estq_fisico`;
+      await tx`insert into operacoes.cad_produtos (cnpj_id, sku, gtin, nome, marca, modelo, tipo, estq_fisico, sku_pai, cor, tamanho, referencia, ativo, imagem, categoria, grupo, departamento, fornecedor, genero, custo, preco, id_weesu, dados)
+        select * from jsonb_to_recordset(${tx.json(rows.slice(i, i + 2000) as never)}::jsonb) as x(cnpj_id text, sku text, gtin text, nome text, marca text, modelo text, tipo text, estq_fisico numeric,
+          sku_pai text, cor text, tamanho text, referencia text, ativo boolean, imagem text, categoria text, grupo text, departamento text, fornecedor text, genero text, custo numeric, preco numeric, id_weesu text, dados jsonb)
+        on conflict (cnpj_id, sku) do update set gtin = excluded.gtin, nome = excluded.nome, marca = excluded.marca, modelo = excluded.modelo, tipo = excluded.tipo, estq_fisico = excluded.estq_fisico,
+          sku_pai = excluded.sku_pai, cor = excluded.cor, tamanho = excluded.tamanho, referencia = excluded.referencia, ativo = case when operacoes.cad_produtos.ativo is true and excluded.ativo is false then true else excluded.ativo end,
+          imagem = excluded.imagem, categoria = excluded.categoria, grupo = excluded.grupo, departamento = excluded.departamento, fornecedor = excluded.fornecedor, genero = excluded.genero,
+          custo = excluded.custo, preco = excluded.preco, id_weesu = excluded.id_weesu, dados = excluded.dados
+        where not (operacoes.cad_produtos.ativo is true and excluded.ativo is false)`;
   });
   if (!fim) return { ok: true, parcial: true, parte, recebidas: rows.length };
   const [t] = await sql`select count(*)::int as n, count(gtin)::int as g from operacoes.cad_produtos where cnpj_id = ${loja}`;
@@ -3682,32 +3698,50 @@ async function subirCadastroEAN(eu: Usuario, b: Record<string, unknown>) {
   return { ok: true, loja, linhas: t.n, com_gtin: t.g, repetidos: Number(b.total_linhas) > t.n ? Number(b.total_linhas) - t.n : 0 };
 }
 // aba "Consulta de itens": o cadastro em tabela (filtros: loja, busca, EAN duplicado na loja / entre lojas, sem EAN, com/sem estoque)
-async function itensEAN(lojaQ: unknown, filtroQ: unknown, qRaw: unknown, limiteQ: unknown) {
+const COLS_FILTRO_EAN = ['marca', 'categoria', 'fornecedor', 'genero', 'cor', 'tamanho', 'grupo', 'departamento'];
+async function itensEAN(lojaQ: unknown, filtroQ: unknown, qRaw: unknown, limiteQ: unknown, F: Record<string, string> = {}, comCusto = false, facetas = false) {
   const loja = ['DIGOS', 'CACAL', 'DROSA'].includes(String(lojaQ || '').toUpperCase()) ? String(lojaQ).toUpperCase() : '';
   const filtro = ['dup_loja', 'dup_todas', 'sem_ean', 'com_estoque', 'sem_estoque'].includes(String(filtroQ || '')) ? String(filtroQ) : '';
   const q = String(qRaw || '').trim().toUpperCase().slice(0, 80), lim = Math.min(60000, Math.max(1, Number(limiteQ) || 500));
   const L = await sql`with s as (select distinct on (cnpj_id) id, cnpj_id from operacoes.rs_sync where status = 'ok' order by cnpj_id, id desc),
       est as (select e.cnpj_id, upper(e.sku) as sku, sum(e.estq_fisico)::float as q from operacoes.rs_estoque e join s on s.id = e.sync_id group by 1, 2),
-      gl as (select cnpj_id, gtin, count(*)::int as n from operacoes.cad_produtos where gtin is not null group by 1, 2),
-      gt as (select gtin, count(distinct sku)::int as n from operacoes.cad_produtos where gtin is not null group by 1),
-      b as (select c.cnpj_id as loja, c.sku, c.gtin, c.modelo, c.nome, c.marca, c.tipo, est.q as estoque, coalesce(gl.n, 0) as skus_ean_loja, coalesce(gt.n, 0) as skus_ean
+      gl as (select cnpj_id, gtin, count(*)::int as n from operacoes.cad_produtos where gtin is not null and ativo is not false group by 1, 2),
+      gt as (select gtin, count(distinct sku)::int as n from operacoes.cad_produtos where gtin is not null and ativo is not false group by 1),
+      b as (select c.cnpj_id as loja, c.sku, c.gtin, c.modelo, c.nome, c.marca, c.tipo, est.q as estoque, coalesce(gl.n, 0) as skus_ean_loja, coalesce(gt.n, 0) as skus_ean,
+          c.sku_pai, c.cor, c.tamanho, c.referencia, c.ativo, c.imagem, c.categoria, c.grupo, c.departamento, c.fornecedor, c.genero, c.id_weesu,
+          ${comCusto ? sql`c.custo::float8` : sql`null::float8`} as custo, ${comCusto ? sql`c.preco::float8` : sql`null::float8`} as preco, ${lim > 500 ? sql`c.dados` : sql`null::jsonb`} as dados
         from operacoes.cad_produtos c left join est on est.cnpj_id = c.cnpj_id and est.sku = c.sku
         left join gl on gl.cnpj_id = c.cnpj_id and gl.gtin = c.gtin left join gt on gt.gtin = c.gtin
         where (${loja} = '' or c.cnpj_id = ${loja})
-          and (${q} = '' or c.sku like ${'%' + q + '%'} or c.gtin = ${q} or upper(coalesce(c.modelo, '')) like ${q + '%'} or upper(coalesce(c.nome, '')) like ${'%' + q + '%'}))
+          and (${q} = '' or c.sku like ${'%' + q + '%'} or c.gtin = ${q} or upper(coalesce(c.modelo, '')) like ${q + '%'} or upper(coalesce(c.sku_pai, '')) like ${q + '%'} or upper(coalesce(c.nome, '')) like ${'%' + q + '%'})
+          and (${F.marca || ''} = '' or c.marca = ${F.marca || ''}) and (${F.categoria || ''} = '' or c.categoria = ${F.categoria || ''}) and (${F.fornecedor || ''} = '' or c.fornecedor = ${F.fornecedor || ''})
+          and (${F.genero || ''} = '' or c.genero = ${F.genero || ''}) and (${F.cor || ''} = '' or c.cor = ${F.cor || ''}) and (${F.tamanho || ''} = '' or c.tamanho = ${F.tamanho || ''})
+          and (${F.grupo || ''} = '' or c.grupo = ${F.grupo || ''}) and (${F.departamento || ''} = '' or c.departamento = ${F.departamento || ''})
+          and (${F.ativo || ''} = '' or (${F.ativo || ''} = 'sim' and c.ativo is not false) or (${F.ativo || ''} = 'nao' and c.ativo is false))
+          and (${F.foto || ''} = '' or (${F.foto || ''} = 'com' and c.imagem is not null) or (${F.foto || ''} = 'sem' and c.imagem is null)))
     select *, count(*) over ()::int as total, sum(prim) over ()::int as n_eans from (
       select *, (row_number() over (partition by gtin order by loja, sku) = 1 and gtin is not null)::int as prim from b
       where case ${filtro} when 'dup_loja' then skus_ean_loja > 1 when 'dup_todas' then skus_ean > 1 when 'sem_ean' then gtin is null
                            when 'com_estoque' then coalesce(estoque, 0) > 0 when 'sem_estoque' then coalesce(estoque, 0) <= 0 else true end) f
     order by case when ${filtro} like 'dup%' then gtin end, loja, sku limit ${lim}` as any[];
-  return { total: L[0]?.total || 0, eans: L[0]?.n_eans || 0, linhas: L.map(({ total, n_eans, prim, ...x }) => x) };
+  const fac = facetas ? await facetasEAN(loja) : null;
+  return { total: L[0]?.total || 0, eans: L[0]?.n_eans || 0, linhas: L.map(({ total, n_eans, prim, ...x }) => x), facetas: fac, com_custo: comCusto };
+}
+async function facetasEAN(lojaQ: unknown) {
+  const loja = ['DIGOS', 'CACAL', 'DROSA'].includes(String(lojaQ || '').toUpperCase()) ? String(lojaQ).toUpperCase() : '';
+  const out: Record<string, string[]> = {};
+  for (const c of COLS_FILTRO_EAN) {
+    const R = await sql`select distinct ${sql(c)} as v from operacoes.cad_produtos where ${sql(c)} is not null and (${loja} = '' or cnpj_id = ${loja}) order by 1 limit 500`;
+    out[c] = (R as any[]).map((r) => String(r.v));
+  }
+  return out;
 }
 async function buscaEAN(qRaw: unknown) {
   const q = codEAN(qRaw); if (q.length < 3) throw new Erro(400, 'Código muito curto');
   const lojas = ((await sql`select id from operacoes.cnpjs where ativo order by id`) as any[]).map((x) => x.id);
   const S = await syncsEST(lojas), ids = S.map((x) => Number(x.id));
   // 1) cadastro exato (SKU ou EAN) → SKUs da variação
-  const cadEx = await sql`select cnpj_id as loja, sku, gtin, nome, marca, modelo from operacoes.cad_produtos where sku = ${q} or gtin = ${q} limit 50` as any[];
+  const cadEx = await sql`select cnpj_id as loja, sku, gtin, nome, marca, modelo, ativo from operacoes.cad_produtos where sku = ${q} or gtin = ${q} limit 50` as any[];
   const skus = new Set<string>([q, ...cadEx.map((c) => c.sku)]);
   // 2) estoque: pelo SKU ou pelo EAN que vem no relatório de estoque
   let est = ids.length ? await sql`select s.cnpj_id as loja, e.path_endereco as pos, upper(e.sku) as sku, max(e.gtin) as gtin, max(e.produto) as produto, sum(e.estq_fisico)::float as q
@@ -3725,12 +3759,13 @@ async function buscaEAN(qRaw: unknown) {
   est.forEach((e) => skus.add(e.sku));
   const alvos = [...skus].slice(0, 300);
   // 3) cadastro de novo: exato pelos SKUs achados + o modelo (SKU pai) de que a variação faz parte
-  const cad = await sql`select cnpj_id as loja, sku, gtin, nome, marca, modelo, case when sku = any(${alvos}::text[]) or gtin = ${q} then 'exato' else 'modelo' end as nivel
+  const cad = await sql`select cnpj_id as loja, sku, gtin, nome, marca, modelo, sku_pai, cor, tamanho, ativo, imagem, categoria, fornecedor, genero,
+      case when sku = any(${alvos}::text[]) or gtin = ${q} then 'exato' else 'modelo' end as nivel
     from operacoes.cad_produtos c
     where c.sku = any(${alvos}::text[]) or c.gtin = ${q}
        or exists (select 1 from unnest(${alvos}::text[]) a where left(a, length(c.sku) + 1) = c.sku || '-')
        or ${porModelo} and c.sku = ${q}
-       or upper(coalesce(c.modelo, '')) = ${q}
+       or upper(coalesce(c.modelo, '')) = ${q} or upper(coalesce(c.sku_pai, '')) = ${q}
     limit 300` as any[];
   const cargas = await cargasEAN();
   const nome = est.find((e) => e.produto)?.produto || cad.find((c) => c.nome)?.nome || null;
@@ -3742,8 +3777,9 @@ async function buscaEAN(qRaw: unknown) {
       carga: (cargas as any[]).find((c) => c.loja === loja) || null };
   });
   // EAN ligado a mais de um SKU no cadastro = erro de cadastro (a tela avisa)
-  const skusEan = /^\d+$/.test(q) ? [...new Set(cadEx.filter((c) => c.gtin === q).map((c) => c.sku))] : [];
-  return { codigo: q, skus: [...new Set(est.map((e) => e.sku).concat(cadEx.map((c) => c.sku)))].slice(0, 50), skus_ean: skusEan, por_modelo: porModelo, nome, lojas: res };
+  const skusEan = /^\d+$/.test(q) ? [...new Set(cadEx.filter((c) => c.gtin === q && c.ativo !== false).map((c) => c.sku))] : [];
+  const imagem = cad.find((c) => c.nivel === 'exato' && c.imagem)?.imagem || cad.find((c) => c.imagem)?.imagem || null;
+  return { codigo: q, skus: [...new Set(est.map((e) => e.sku).concat(cadEx.map((c) => c.sku)))].slice(0, 50), skus_ean: skusEan, por_modelo: porModelo, nome, imagem, lojas: res };
 }
 // ---------- disparo do robô do Seenc (GitHub Actions) pelo Supabase — 09/12/2026 ----------
 // O agendamento do próprio GitHub atrasava HORAS (o fechamento das 18:37 rodou às 03:04 e às 04:15 → "hoje" já era o dia seguinte → 0 arquivo).
@@ -6399,8 +6435,10 @@ Deno.serve(async (req) => {
       return json(await buscaEAN(url.searchParams.get('q')));
     }
     if (rota === '/ean/itens' && req.method === 'GET') {
-      await usuarioDaRequisicao(req, 'pesq_ean', 'ver');
-      return json(await itensEAN(url.searchParams.get('loja'), url.searchParams.get('filtro'), url.searchParams.get('q'), url.searchParams.get('limite')));
+      const euEan = await usuarioDaRequisicao(req, 'pesq_ean', 'ver');
+      const F = Object.fromEntries([...COLS_FILTRO_EAN, 'ativo', 'foto'].map((c) => [c, String(url.searchParams.get('f_' + c) || '').slice(0, 200)]));
+      return json(await itensEAN(url.searchParams.get('loja'), url.searchParams.get('filtro'), url.searchParams.get('q'), url.searchParams.get('limite'), F,
+        pode(euEan, 'pesq_ean', 'editar'), url.searchParams.get('facetas') === '1'));
     }
     if (rota === '/ean/cargas' && req.method === 'GET') {
       await usuarioDaRequisicao(req, 'pesq_ean', 'ver');
