@@ -577,7 +577,11 @@ async function listarFull(ini: string | null, fim: string | null) {
     order by 1`;
   const lojas = await sql`select id, nome from operacoes.cnpjs where ativo order by (id <> 'DIGOS'), nome`;
   const [{ f: m3PorPar }] = await sql`select operacoes.m3_por_par()::float8 as f`;
-  return { ini, fim, desde, m3_por_par: m3PorPar, envios: envios.map(envioJs), coletas, coletadores: nomes.map((x) => x.n), lojas, status: STATUS_FULL, motivos: MOTIVOS_FULL, hoje: hojeBRT() };
+  // alerta de estoque (solicitado × físico do Seenc) nos envios ainda não separados que vieram de um planejamento
+  const progr = (envios as any[]).filter((e) => e.status === 'programado' && e.plano_id).map((e) => Number(e.plano_id));
+  const PL = progr.length ? await sql`select id, cnpj_id, itens from operacoes.full_planos where id = any(${progr}::bigint[])` : [];
+  const AL = await alertasEstoqueFull(PL as any[]);
+  return { ini, fim, desde, m3_por_par: m3PorPar, envios: envios.map((e) => ({ ...envioJs(e), estoque_alerta: e.status === 'programado' && e.plano_id ? AL.get(String(e.plano_id)) || null : null })), coletas, coletadores: nomes.map((x) => x.n), lojas, status: STATUS_FULL, motivos: MOTIVOS_FULL, hoje: hojeBRT() };
 }
 
 async function salvarEnvio(eu: Usuario, b: Record<string, unknown>) {
@@ -727,6 +731,76 @@ async function eventoPlan(tx: any, planoId: number, por: string, acao: string, d
   await tx`insert into operacoes.full_plano_eventos (plano_id, por, acao, detalhe) values (${planoId}, ${por}, ${acao}, ${detalhe === null ? null : tx.json(detalhe as never)})`;
 }
 
+
+// ---------- FULL: solicitado × estoque físico do Seenc (17/12) ----------
+// O plano tem produto (modelo) + cor (nome) + grade; o Seenc tem SKU "<modelo>-<sigla da cor>-<nº>". A sigla é casada com o nome
+// da cor por subsequência (AR ⊂ AREIA, BCOFF ⊂ BRANCO OFF); empate → "cor não identificada" e soma as cores (não alarma à toa).
+// Só ALERTA, nunca trava. Vale enquanto a coleta não foi separada (rascunho/validação/devolvida e envio programado).
+const semAcentoUp = (v: unknown) => String(v ?? '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toUpperCase();
+const chaveEstFull = (i: Record<string, unknown>, loja: string) => `${String(i.produto || '').trim().toUpperCase()}|${String(i.cor || '').trim().toUpperCase()}|${String(i.loja || loja)}`;
+async function estoqueSkusFull(pares: { loja: string; produto: string }[]) {
+  const lojas = [...new Set(pares.map((x) => x.loja))].filter((l) => ['DIGOS', 'CACAL', 'DROSA'].includes(l));
+  const S = lojas.length ? await syncsEST(lojas) : [], ids = S.map((x) => Number(x.id));
+  const pats = [...new Set(pares.map((x) => String(x.produto || '').trim().toUpperCase()).filter((x) => x.length >= 3))].map((x) => x.replace(/[\\%_]/g, (c) => '\\' + c) + '-%');
+  const R = ids.length && pats.length ? await sql`select s.cnpj_id as loja, e.sku, sum(e.estq_fisico)::float as q from operacoes.rs_estoque e join operacoes.rs_sync s on s.id = e.sync_id
+    where e.sync_id = any(${ids}::bigint[]) and upper(e.sku) like any(${pats}::text[]) group by 1, 2` : [];
+  const mapa = new Map<string, Map<string, number>>();
+  for (const r of R as any[]) { if (!mapa.has(r.loja)) mapa.set(r.loja, new Map()); mapa.get(r.loja)!.set(String(r.sku).toUpperCase(), Number(r.q) || 0); }
+  return { mapa, em: Object.fromEntries(S.map((x) => [x.cnpj_id, x.em])) as Record<string, string> };
+}
+function avaliarItensFull(itens: Record<string, unknown>[], lojaPadrao: string, mapa: Map<string, Map<string, number>>, em: Record<string, string>) {
+  const linhas: Record<string, { sku: string | null; amb: boolean; cores: string[]; t: Record<string, number> }> = {};
+  const faltas: { produto: string; cor: string; loja: string; tam: string; pedido: number; fisico: number }[] = [];
+  const subseq = (c: string, n: string) => { if (!c || c[0] !== n[0]) return false; let j = 0; for (const ch of n) if (ch === c[j]) j++; return j === c.length; };
+  // 1ª passada: siglas que casam com cada linha; a sigla que é a ÚNICA opção de uma cor sai das opções das outras cores do mesmo modelo
+  // (ex.: CACAU só casa com CA → CARAMELO, que casaria com CA e CL, fica com CL)
+  const dono = new Map<string, string>();
+  for (const i of itens) {
+    const prod = String(i.produto || '').trim().toUpperCase(), loja = String(i.loja || lojaPadrao), nomeCor = semAcentoUp(i.cor).replace(/[^A-Z]/g, '');
+    if (!prod || !nomeCor) continue;
+    const ccs = new Set<string>(); for (const sku of (mapa.get(loja) || new Map()).keys()) if (sku.startsWith(prod + '-')) { const r = sku.slice(prod.length + 1).split('-'); r.pop(); ccs.add(r.join('')); }
+    const c = [...ccs].filter((x) => subseq(x, nomeCor)), mx = Math.max(0, ...c.map((x) => x.length)), b = c.filter((x) => x.length === mx);
+    if (b.length === 1) dono.set(`${loja}|${prod}|${b[0]}`, nomeCor);
+  }
+  for (const i of itens) {
+    const prod = String(i.produto || '').trim().toUpperCase(), loja = String(i.loja || lojaPadrao), k = chaveEstFull(i, lojaPadrao);
+    if (!prod || linhas[k] || !em[loja]) continue;
+    const nomeCor = semAcentoUp(i.cor).replace(/[^A-Z]/g, ''), porCor = new Map<string, Map<string, number>>();
+    for (const [sku, q] of mapa.get(loja) || []) {
+      if (!sku.startsWith(prod + '-')) continue;
+      const resto = sku.slice(prod.length + 1).split('-'), tam = resto.pop() || '', cc = resto.join('');
+      if (!/^\d{2}([.,]5)?$/.test(tam)) continue;
+      if (!porCor.has(cc)) porCor.set(cc, new Map()); const m = porCor.get(cc)!; m.set(tam, (m.get(tam) || 0) + q);
+    }
+    const ccs = [...porCor.keys()], casam0 = nomeCor ? ccs.filter((c) => subseq(c, nomeCor)) : [];
+    const livres = casam0.filter((c) => { const d = dono.get(`${loja}|${prod}|${c}`); return !d || d === nomeCor; }), casam = livres.length ? livres : casam0;
+    const maior = casam.length ? Math.max(...casam.map((c) => c.length)) : 0, melhores = casam.filter((c) => c.length === maior);
+    const usar = melhores.length ? melhores : ccs;   // sem casar nenhuma sigla: soma as cores do modelo (e avisa se forem várias)
+    const amb = usar.length > 1, t: Record<string, number> = {};
+    for (const c of usar) for (const [tam, q] of porCor.get(c)!) t[tam] = (t[tam] || 0) + q;
+    linhas[k] = { sku: usar.length === 1 ? `${prod}-${usar[0]}` : null, amb, cores: amb ? usar : [], t };
+  }
+  // soma o pedido por linha (a mesma cor pode estar em 2 linhas) e compara
+  const ped = new Map<string, number>();
+  for (const i of itens) { const k = chaveEstFull(i, lojaPadrao); if (!linhas[k]) continue; for (const [tam, q] of Object.entries((i.q || {}) as Record<string, unknown>)) if (Number(q) > 0) ped.set(`${k}#${tam}`, (ped.get(`${k}#${tam}`) || 0) + Number(q)); }
+  for (const [kt, q] of ped) { const [k, tam] = kt.split('#'), L = linhas[k], f = Math.max(0, L.t[tam] || 0); if (q > f) { const [produto, cor, loja] = k.split('|'); faltas.push({ produto, cor, loja, tam, pedido: q, fisico: f }); } }
+  return { linhas, faltas, em };
+}
+async function estoquePlanoFull(b: Record<string, unknown>) {
+  const loja = String(b.cnpj_id || '').toUpperCase(), itens = (Array.isArray(b.itens) ? b.itens : []).slice(0, 400) as Record<string, unknown>[];
+  if (!['DIGOS', 'CACAL', 'DROSA'].includes(loja)) throw new Erro(400, 'Loja inválida');
+  const { mapa, em } = await estoqueSkusFull(itens.map((i) => ({ loja: String(i.loja || loja), produto: String(i.produto || '') })));
+  return avaliarItensFull(itens, loja, mapa, em);
+}
+// resumo por plano (lista de planos e cards de envio): quantas numerações pedem mais do que o Seenc tem
+async function alertasEstoqueFull(planos: { id: unknown; cnpj_id: string; itens: unknown }[]) {
+  const out = new Map<string, { numeracoes: number; pares: number; linhas: number }>(); if (!planos.length) return out;
+  const pares = planos.flatMap((p) => ((p.itens || []) as Record<string, unknown>[]).map((i) => ({ loja: String(i.loja || p.cnpj_id), produto: String(i.produto || '') })));
+  const { mapa, em } = await estoqueSkusFull(pares);
+  for (const p of planos) { const r = avaliarItensFull((p.itens || []) as Record<string, unknown>[], p.cnpj_id, mapa, em);
+    if (r.faltas.length) out.set(String(p.id), { numeracoes: r.faltas.length, pares: r.faltas.reduce((t, f) => t + f.pedido - f.fisico, 0), linhas: new Set(r.faltas.map((f) => `${f.produto}|${f.cor}`)).size }); }
+  return out;
+}
 async function listarPlanos(ini: string | null, fim: string | null) {
   // padrão: tudo que está em andamento + aprovados/cancelados dos últimos 60 dias
   const desde = addDias(hojeBRT(), -60);
@@ -739,7 +813,12 @@ async function listarPlanos(ini: string | null, fim: string | null) {
     from operacoes.full_planos
     where status in ('rascunho', 'validacao', 'devolvido') or atualizado_em >= ${desde}::date
     order by data_expedicao nulls first, id desc`;
-  return { planos, faixas: FAIXAS_PLAN, hoje: hojeBRT() };
+  // alerta de estoque: só nas coletas que ainda não foram separadas
+  const ativos = (planos as any[]).filter((p) => ['rascunho', 'validacao', 'devolvido', 'aprovado'].includes(p.status)).map((p) => Number(p.id));
+  const IT = ativos.length ? await sql`select p.id, p.cnpj_id, p.itens from operacoes.full_planos p left join operacoes.full_envios e on e.id = p.envio_id
+    where p.id = any(${ativos}::bigint[]) and (p.status <> 'aprovado' or e.status = 'programado')` : [];
+  const AL = await alertasEstoqueFull(IT as any[]);
+  return { planos: (planos as any[]).map((p) => ({ ...p, estoque_alerta: AL.get(String(p.id)) || null })), faixas: FAIXAS_PLAN, hoje: hojeBRT() };
 }
 async function abrirPlano(id: number) {
   const [p] = await sql`select ${SEL_PLAN(sql)}, itens from operacoes.full_planos where id = ${id}`;
@@ -1208,6 +1287,43 @@ async function produtividadeFull(ini: string, fim: string) {
     order by min(p.inicio)`;
   return { ini, fim, apontamentos: aps };
 }
+
+// ---------- Ritmo de separação por bloco (17/12): o bloco 4 foi liberado e esgotado antes dos demais? ----------
+// Base: relatório de separações do Seenc (robô). Horário = "Separado em" (bipagem) em Brasília; onda = operador × início.
+// "Fim do bloco 4" = horário em que 95% dos pares do bloco 4 do dia já tinham sido bipados (o resto costuma ser pedido que entra tarde).
+async function ritmoSeparacao(ini: string, fim: string, lojaQ: string, baseQ: string, diaQ: string | null, porPessoa: boolean) {
+  const loja = ['DIGOS', 'CACAL', 'DROSA'].includes(lojaQ) ? lojaQ : 'DIGOS', base = ['cross', 'full', 'sem_canal', 'todos'].includes(baseQ) ? baseQ : 'cross';
+  const V = (a: string, b: string) => sql`select dia, coalesce(bloco, 0) as bloco, coalesce(rua, 0) as rua, pares, coalesce(feito_em, inicio_em) as t, operador, inicio_em, fim_em, pedido
+    from operacoes.vw_seenc_separacao where dia between ${a}::date and ${b}::date and cnpj_id = ${loja} and (${base} = 'todos' or classe = ${base}) and coalesce(feito_em, inicio_em) is not null`;
+  const dias = await sql`with v as (${V(ini, fim)}),
+    d as (select dia, min(t) filter (where bloco = 4) as b4_ini, percentile_disc(0.95) within group (order by t) filter (where bloco = 4) as b4_fim, max(t) filter (where bloco = 4) as b4_ult,
+            min(t) filter (where bloco not in (0, 4)) as out_ini, coalesce(sum(pares) filter (where bloco = 4), 0)::float8 as p4,
+            coalesce(sum(pares) filter (where bloco not in (0, 4)), 0)::float8 as pout, coalesce(sum(pares) filter (where bloco = 0), 0)::float8 as p0 from v group by dia),
+    a as (select v.dia, coalesce(sum(v.pares) filter (where v.bloco not in (0, 4) and v.t < d.b4_fim), 0)::float8 as pout_antes from v join d using (dia) group by v.dia),
+    op as (select dia, operador, inicio_em, pedido, bool_or(bloco = 4) as p4, bool_or(bloco not in (0, 4)) as po, min(t) as t0 from v group by 1, 2, 3, 4),
+    o as (select dia, operador, inicio_em, bool_or(p4) as tem4, bool_or(po) as outros, bool_or(po and not p4) as so_outros, min(t0) as t0 from op group by 1, 2, 3),
+    w as (select o.dia, count(*)::int as ondas, count(*) filter (where tem4 and so_outros)::int as mistas,
+            count(*) filter (where not tem4 and outros and coalesce(o.inicio_em, o.t0) < d.b4_fim)::int as outras_antes from o join d using (dia) group by o.dia)
+    select d.dia::text as dia, d.b4_ini, d.b4_fim, d.b4_ult, d.out_ini, d.p4, d.pout, d.p0, a.pout_antes, w.ondas, w.mistas, w.outras_antes
+    from d join a using (dia) join w using (dia) order by d.dia`;
+  const dia = diaQ && dataValida(diaQ) ? diaQ : ((dias as any[]).at(-1)?.dia || null);
+  let detalhe = null;
+  if (dia) {
+    const min = await sql`with v as (${V(dia, dia)})
+      select (extract(hour from t at time zone 'America/Sao_Paulo') * 60 + extract(minute from t at time zone 'America/Sao_Paulo'))::int as m, bloco, rua, sum(pares)::float8 as p
+      from v group by 1, 2, 3 order by 1`;
+    const ondas = await sql`with v as (${V(dia, dia)})
+      select ${porPessoa ? sql`initcap(lower(operador))` : sql`null::text`} as operador, inicio_em, max(fim_em) as fim_em, min(t) as t0, max(t) as t1, sum(pares)::float8 as pares,
+        count(distinct pedido)::int as pedidos, jsonb_object_agg(bloco, pb) as blocos,
+        count(distinct pedido) filter (where not p4 and po)::int as ped_outros, count(distinct pedido) filter (where p4)::int as ped_b4
+      from (select operador, inicio_em, fim_em, t, pares, pedido, bloco, sum(pares) over (partition by operador, inicio_em, bloco) as pb,
+              bool_or(bloco = 4) over (partition by operador, inicio_em, pedido) as p4, bool_or(bloco not in (0, 4)) over (partition by operador, inicio_em, pedido) as po from v) x
+      group by operador, inicio_em order by min(t)`;
+    detalhe = { dia, minutos: (min as any[]).map((r) => [r.m, r.bloco, r.rua, r.p]), ondas };
+  }
+  return { ini, fim, loja, base, dias, detalhe, por_pessoa: porPessoa };
+}
+
 
 // Produção consolidada do time (por enquanto o FULL; CROSS, inventário e movimentações entram aqui)
 // ---------- Indicadores do Cross (Produção do time): relatório "Ações de usuários - separação" do Seenc (Dados do Seenc) ----------
@@ -2153,7 +2269,10 @@ async function fimCargaSeenc(eu: Usuario, b: Record<string, unknown>) {
     returning id::text, tipo, cnpj_id, periodo_ini::text, periodo_fim::text, novas, atualizadas, iguais`;
   if (!r) throw new Erro(404, 'Carga não encontrada ou já concluída');
   await auditar(eu.login, 'seenc_carga', `${r.tipo} ${r.cnpj_id} ${r.periodo_ini}..${r.periodo_fim}`, null, { novas: r.novas, atualizadas: r.atualizadas, iguais: r.iguais });
-  return { ok: true, carga: r };
+  // inventário do Seenc carregado: vira ficha na central (sem duplicar). Erro aqui nunca derruba a carga do robô.
+  let inventarios = null;
+  if (r.tipo === 'inventario') try { inventarios = await importarInvSeencEST(r.periodo_ini, r.periodo_fim, 'robô Seenc'); } catch (e) { console.error('importar inventários do Seenc', e); }
+  return { ok: true, carga: r, inventarios };
 }
 async function excluirCargaSeenc(eu: Usuario, b: Record<string, unknown>) {
   return await sql.begin(async (tx) => {
@@ -3325,7 +3444,7 @@ async function donosEST() {
   return (pos: string) => { const m = String(pos).match(/BL(\d+)-RUA(\d+)-P(\d+)/); return m ? dono.get(`${Number(m[1])}|${Number(m[2])}|${Number(m[3])}`) || null : null; };
 }
 async function inventariosEST(de: string, ate: string) {
-  const R = await sql`select id, path_endereco as pos, lojas, data_inv::text as data_inv, inventariado_por, inventariado_login, estoque_em, pares::float as pares, skus, obs, feito_em, feito_por,
+  const R = await sql`select id, path_endereco as pos, lojas, data_inv::text as data_inv, inventariado_por, inventariado_login, estoque_em, pares::float as pares, skus, obs, feito_em, feito_por, origem,
       coalesce(lote, (extract(epoch from feito_em) * 1000)::bigint::text || '|' || coalesce(feito_por, '')) as lote
     from operacoes.est_inventarios where coalesce(data_inv, (feito_em at time zone 'America/Sao_Paulo')::date) between ${de}::date and ${ate}::date order by feito_em desc, path_endereco limit 5000`;
   const donoDe = await donosEST();
@@ -3831,6 +3950,122 @@ async function itensInventarioEST(b: any) {
   const itens = (v: any) => { let x = v; for (let k = 0; k < 2 && typeof x === 'string'; k++) { try { x = JSON.parse(x); } catch { return []; } } return Array.isArray(x) ? x : []; };
   return { registros: (R as any[]).map((r) => ({ ...r, id: Number(r.id), itens: itens(r.itens) })) };
 }
+
+// ---------- Inventários do Seenc viram ficha na central sozinhos (17/12) ----------
+// Cada prédio/andar contado e FINALIZADO no Seenc (relatório de inventário do robô) vira um registro com origem 'seenc'.
+// Não duplica: pula se já existe ficha (manual ou do Seenc) do mesmo andar — ou do prédio inteiro — da mesma loja até 3 dias de diferença.
+// O lançamento manual faz a mesma checagem (inventarioEST) e não grava o que já está registrado.
+const JANELA_DUP_INV = 3;
+function cobreInvEST(a: { pos: string; lojas?: string[] | null; dia: string }, b: { pos: string; lojas?: string[] | null; dia: string }) {
+  const x = partesEndEST(a.pos), y = partesEndEST(b.pos);
+  if (x.bl == null || x.bl !== y.bl || x.rua !== y.rua || x.pr !== y.pr) return false;
+  if (x.an != null && y.an != null && x.an !== y.an) return false;
+  const la = a.lojas || [], lb = b.lojas || []; if (la.length && lb.length && !la.some((l) => lb.includes(l))) return false;
+  return Math.abs(difDiasEST(a.dia, b.dia)) <= JANELA_DUP_INV;
+}
+async function fichasPertoEST(de: string, ate: string) {
+  return (await sql`select id, path_endereco as pos, lojas, coalesce(data_inv, (feito_em at time zone 'America/Sao_Paulo')::date)::text as dia, origem
+    from operacoes.est_inventarios where coalesce(data_inv, (feito_em at time zone 'America/Sao_Paulo')::date) between ${addDias(de, -JANELA_DUP_INV)}::date and ${addDias(ate, JANELA_DUP_INV)}::date`) as any[];
+}
+async function importarInvSeencEST(de: string, ate: string, por: string) {
+  const G = await sql`select cnpj_id, dia::text as dia,
+      substring(upper(endereco) from '(?:^|-)BL(\\d+)(?:-|$)')::int as bl, substring(upper(endereco) from '(?:^|-)RUA(\\d+)(?:-|$)')::int as rua,
+      substring(upper(endereco) from '(?:^|-)P(\\d+)(?:-|$)')::int as pr, substring(upper(endereco) from '(?:^|-)A(\\d+)(?:-|$)')::int as an,
+      string_agg(distinct initcap(lower(operador)), ', ') as quem, max(fim_em) as fim,
+      jsonb_agg(jsonb_build_object('sku', sku, 'produto', produto, 'q', coalesce(qtd, 0))) as itens
+    from operacoes.seenc_acoes where tipo = 'inventario' and dia between ${de}::date and ${ate}::date and coalesce(operador, '') <> ''
+      and coalesce(dados->>'Status', '') !~* 'cancel' and endereco ~* '(^|-)BL\\d+-RUA\\d+-P\\d+'
+    group by 1, 2, 3, 4, 5, 6 having count(*) filter (where fim_em is null) = 0`;
+  const F = await fichasPertoEST(de, ate), chaves = new Set((await sql`select seenc_chave from operacoes.est_inventarios where seenc_chave is not null
+    and data_inv between ${addDias(de, -1)}::date and ${addDias(ate, 1)}::date`).map((r: any) => r.seenc_chave));
+  const novas: any[] = []; let jaTinha = 0;
+  for (const g of G as any[]) {
+    const pos = `BL${g.bl}-RUA${g.rua}-P${g.pr}${g.an != null ? `-A${g.an}` : ''}`, chave = `${g.cnpj_id}|${g.dia}|${pos}`, alvo = { pos, lojas: [g.cnpj_id], dia: g.dia };
+    if (chaves.has(chave) || F.some((f) => cobreInvEST(f, alvo)) || novas.some((n) => n.seenc_chave === chave)) { jaTinha++; continue; }
+    const porSku = new Map<string, any>(); for (const i of (g.itens || []) as any[]) { const k = String(i.sku || '').toUpperCase(); if (!k) continue;
+      const x = porSku.get(k) || porSku.set(k, { loja: g.cnpj_id, sku: k, produto: i.produto || null, q: 0 }).get(k); x.q += Number(i.q) || 0; }
+    const itens = [...porSku.values()];
+    novas.push({ path_endereco: pos, lojas: [g.cnpj_id], estoque_em: g.fim, pares: itens.reduce((t, i) => t + i.q, 0), skus: itens.length, itens, obs: 'Importado do inventário do Seenc (robô)',
+      data_inv: g.dia, inventariado_por: g.quem, lote: `seenc|${g.cnpj_id}|${g.dia}|BL${g.bl}-RUA${g.rua}-P${g.pr}`, feito_por: por, origem: 'seenc', seenc_chave: chave });
+  }
+  if (novas.length) await sql.begin(async (tx: any) => {
+    for (const r of novas) await tx`insert into operacoes.est_inventarios (path_endereco, lojas, estoque_em, pares, skus, itens, obs, data_inv, inventariado_por, lote, feito_por, origem, seenc_chave)
+      values (${r.path_endereco}, ${r.lojas}, ${r.estoque_em}, ${r.pares}, ${r.skus}, ${tx.json(r.itens)}, ${r.obs}, ${r.data_inv}::date, ${r.inventariado_por}, ${r.lote}, ${r.feito_por}, ${r.origem}, ${r.seenc_chave})
+      on conflict do nothing`;
+    await auditar(por, 'estoque.inventario.seenc', `${novas.length} endereço(s)`, null, { de, ate, importados: novas.length, ja_tinha: jaTinha }, tx);
+  });
+  return { ok: true, importados: novas.length, ja_tinha: jaTinha, de, ate };
+}
+
+// ---------- Gestão - Estoque › Rastreio - Movimentações (17/12): quem mexeu no SKU / no endereço ----------
+// Fonte: ações do Seenc que o robô baixa (separação, alocação, movimentação, inventário, conferência). Nome da pessoa: só para quem edita
+// estoque ou pessoas (rastrear falha de processo); os demais veem a ação sem o nome.
+const TIPOS_RASTREIO = ['separacao', 'alocacao', 'movimentacao', 'inventario', 'conferencia'];
+async function rastreioEST(q: URLSearchParams, comNome: boolean) {
+  const lojas = lojasEST(q.get('loja')), h = hojeBRT();
+  const de = ehDia(q.get('de')) ? String(q.get('de')) : addDias(h, -60), ate = ehDia(q.get('ate')) ? String(q.get('ate')) : h;
+  if (de > ate || difDias(de, ate) > 200) throw new Erro(400, 'Período inválido (até 200 dias)');
+  const sku = String(q.get('sku') || '').trim().toUpperCase().replace(/\s+/g, '').slice(0, 60);
+  const end = String(q.get('end') || '').trim().toUpperCase().replace(/\s+/g, '').replace(/^AR\d+-/, '').slice(0, 40);
+  if (sku.length < 3 && end.length < 3) throw new Erro(400, 'Informe o SKU (pai ou variação) ou o endereço');
+  if (end && !/^[A-Z0-9-]+$/.test(end)) throw new Erro(400, 'Endereço inválido');
+  const tipos = String(q.get('tipos') || TIPOS_RASTREIO.join(',')).split(',').filter((t) => TIPOS_RASTREIO.includes(t));
+  const skuEsc = sku.replace(/[\\%_]/g, (c) => '\\' + c), re = end ? `(^|-)${end.replace(/-/g, '-')}(-|$)` : null;
+  const R = await sql`select tipo, cnpj_id as loja, dia::text as dia, coalesce(feito_em, fim_em, inicio_em) as em,
+      ${comNome ? sql`initcap(lower(operador))` : sql`null::text`} as operador, sku, produto, endereco, endereco_destino, qtd::float8 as qtd, qtd_solicitada::float8 as qtd_sol, pedido,
+      dados->>'Quantidade anterior' as qa, dados->>'Quantidade posterior' as qp, dados->>'Quantidade anterior (origem)' as qao, dados->>'Quantidade posterior (origem)' as qpo,
+      dados->>'Quantidade anterior (destino)' as qad, dados->>'Quantidade posterior (destino)' as qpd, dados->>'Status' as status, dados->>'Resultado do produto' as resultado,
+      motivo_abandono
+    from operacoes.seenc_acoes
+    where tipo = any(${tipos}::text[]) and cnpj_id = any(${lojas}::text[]) and dia between ${de}::date and ${ate}::date
+      and (${sku} = '' or upper(sku) = ${sku} or upper(sku) like ${skuEsc + '-%'})
+      and (${re}::text is null or upper(coalesce(endereco, '')) ~ ${re}::text or upper(coalesce(endereco_destino, '')) ~ ${re}::text)
+    order by coalesce(feito_em, fim_em, inicio_em) desc nulls last, id desc limit 3000`;
+  return { de, ate, lojas, sku, end, linhas: R, limite: R.length >= 3000, com_nome: comNome };
+}
+
+// ---------- Gestão - Estoque › Avaliação de produtos (17/12): saldo, entradas, saídas e dias sem venda por SKU ----------
+// Saída = separação no Seenc (venda = Cross/sem canal; Full = envio para o Full). Entrada = alocação. Saldo = estoque atual do Seenc;
+// a curva usa a foto diária de abertura (rs_estoque_dia, desde 24/11/2026) e, antes dela, reconstrói para trás com entradas e saídas.
+const paiSkuEST = (sku: string) => { const p = String(sku || '').toUpperCase().split('-'); return p.length > 2 ? p.slice(0, -2).join('-') : p.join('-'); };
+async function avaliacaoEST(q: URLSearchParams) {
+  const lojas = lojasEST(q.get('loja')), h = hojeBRT();
+  const de = ehDia(q.get('de')) ? String(q.get('de')) : addDias(h, -89), ate = ehDia(q.get('ate')) ? String(q.get('ate')) : h;
+  if (de > ate || difDias(de, ate) > 370) throw new Erro(400, 'Período inválido (até 1 ano)');
+  const S = await syncsEST(lojas), ids = S.map((x) => Number(x.id));
+  const R = await sql`with e as (select upper(sku) as sku, max(produto) as produto, sum(estq_fisico)::float8 as saldo from operacoes.rs_estoque where sync_id = any(${ids}::bigint[]) group by 1),
+      s as (select upper(sku) as sku, coalesce(sum(pares) filter (where dia between ${de}::date and ${ate}::date and classe <> 'full'), 0)::float8 as vendas,
+              coalesce(sum(pares) filter (where dia between ${de}::date and ${ate}::date and classe = 'full'), 0)::float8 as full_,
+              max(dia) filter (where classe <> 'full') as ult_venda, max(dia) filter (where classe = 'full') as ult_full
+            from operacoes.vw_seenc_separacao where cnpj_id = any(${lojas}::text[]) and sku is not null group by 1),
+      a as (select upper(sku) as sku, coalesce(sum(qtd) filter (where dia between ${de}::date and ${ate}::date), 0)::float8 as entradas, max(dia) as ult_entrada, min(dia) as pri_entrada
+            from operacoes.seenc_acoes where tipo = 'alocacao' and cnpj_id = any(${lojas}::text[]) and sku is not null group by 1),
+      n as (select distinct on (upper(sku)) upper(sku) as sku, produto from operacoes.seenc_acoes where cnpj_id = any(${lojas}::text[]) and produto is not null and dia >= ${addDias(de, -60)}::date order by upper(sku), dia desc)
+    select k.sku, coalesce(e.produto, n.produto) as produto, coalesce(e.saldo, 0) as saldo, coalesce(a.entradas, 0) as entradas, coalesce(s.vendas, 0) as vendas, coalesce(s.full_, 0) as full_,
+      s.ult_venda::text as ult_venda, s.ult_full::text as ult_full, a.ult_entrada::text as ult_entrada, a.pri_entrada::text as pri_entrada
+    from (select sku from e union select sku from s where vendas + full_ > 0 union select sku from a where entradas > 0) k
+    left join e using (sku) left join s using (sku) left join a using (sku) left join n using (sku)
+    where coalesce(e.saldo, 0) <> 0 or coalesce(s.vendas, 0) + coalesce(s.full_, 0) > 0 or coalesce(a.entradas, 0) > 0`;
+  const [ini] = await sql`select min(dia)::text as d from operacoes.seenc_acoes where tipo = 'separacao' and cnpj_id = any(${lojas}::text[])`;
+  return { de, ate, hoje: h, lojas, estoque: S.map((x) => ({ loja: x.cnpj_id, em: x.em })), dados_desde: ini?.d || null,
+    skus: (R as any[]).map((r) => [r.sku, paiSkuEST(r.sku), r.produto || '', r.saldo, r.entradas, r.vendas, r.full_, r.ult_venda, r.ult_full, r.ult_entrada, r.pri_entrada]) };
+}
+async function avaliacaoPaiEST(q: URLSearchParams) {
+  const lojas = lojasEST(q.get('loja')), h = hojeBRT(), pai = String(q.get('pai') || '').trim().toUpperCase().slice(0, 60);
+  const de = ehDia(q.get('de')) ? String(q.get('de')) : addDias(h, -89), ate = ehDia(q.get('ate')) ? String(q.get('ate')) : h;
+  if (pai.length < 3) throw new Erro(400, 'Informe o SKU pai'); if (de > ate || difDias(de, ate) > 370) throw new Erro(400, 'Período inválido (até 1 ano)');
+  const pat = pai.replace(/[\\%_]/g, (c) => '\\' + c) + '-%';
+  const [F, Sx, A, M] = await Promise.all([
+    sql`select dia::text as dia, sum(q)::float8 as q from operacoes.rs_estoque_dia where cnpj_id = any(${lojas}::text[]) and upper(sku) like ${pat} and dia between ${de}::date and ${ate}::date group by 1 order by 1`,
+    sql`select dia::text as dia, coalesce(sum(pares) filter (where classe <> 'full'), 0)::float8 as vendas, coalesce(sum(pares) filter (where classe = 'full'), 0)::float8 as full_
+      from operacoes.vw_seenc_separacao where cnpj_id = any(${lojas}::text[]) and upper(sku) like ${pat} and dia between ${de}::date and ${ate}::date group by 1`,
+    sql`select dia::text as dia, sum(qtd)::float8 as q from operacoes.seenc_acoes where tipo = 'alocacao' and cnpj_id = any(${lojas}::text[]) and upper(sku) like ${pat} and dia between ${de}::date and ${ate}::date group by 1`,
+    sql`select dia::text as dia, sum(qtd)::float8 as q from operacoes.seenc_acoes where tipo = 'inventario' and cnpj_id = any(${lojas}::text[]) and upper(sku) like ${pat} and dia between ${de}::date and ${ate}::date
+      and coalesce(dados->>'Quantidade anterior', '') <> '' group by 1`]);
+  const S = await syncsEST(lojas), ids = S.map((x) => Number(x.id));
+  const [agora] = ids.length ? await sql`select coalesce(sum(estq_fisico), 0)::float8 as q from operacoes.rs_estoque where sync_id = any(${ids}::bigint[]) and upper(sku) like ${pat}` : [{ q: 0 }];
+  return { pai, de, ate, hoje: h, lojas, saldo_atual: Number(agora?.q || 0), fotos: F, saidas: Sx, entradas: A, inventarios: M };
+}
 // registra o inventário dos endereços: a foto do que o sistema tem AGORA em cada um (calculada aqui, não vem do navegador)
 async function inventarioEST(eu: Usuario, b: any) {
   const lojas = lojasEST(b.loja), P = posicoesEST(b.posicoes), obs = String(b.obs ?? '').trim().slice(0, 300) || null, hoje = hojeBRT();
@@ -3840,15 +4075,20 @@ async function inventarioEST(eu: Usuario, b: any) {
   if (dataInv > hoje || dataInv < addDias(hoje, -60)) throw new Erro(400, 'Data do inventário inválida (de hoje até 60 dias atrás)');
   const donoDe = await donosEST();
   const lote = crypto.randomUUID(), { S, L } = await itensEST(lojas, P), em = S.length ? S.map((x) => new Date(x.em).getTime()).sort()[0] : null;
-  const rows = P.map((pos) => { const I = L.filter((l) => l.pos === pos);
+  // não duplica: endereço que já tem ficha (do Seenc ou manual) do mesmo andar/prédio e loja até 3 dias de diferença fica de fora
+  const perto = await fichasPertoEST(dataInv, dataInv), ja: string[] = [];
+  const P2 = P.filter((pos) => { const I = L.filter((l) => l.pos === pos), lj = [...new Set(I.map((l) => l.loja))].length ? [...new Set(I.map((l) => l.loja))] : donoDe(pos) ? [donoDe(pos)] : lojas;
+    const dup = perto.some((f) => cobreInvEST(f, { pos, lojas: lj as string[], dia: dataInv })); if (dup) ja.push(pos); return !dup; });
+  if (!P2.length) return { ok: true, registrados: 0, ja_registrados: ja };
+  const rows = P2.map((pos) => { const I = L.filter((l) => l.pos === pos);
     return { path_endereco: pos, lojas: [...new Set(I.map((l) => l.loja))].length ? [...new Set(I.map((l) => l.loja))] : donoDe(pos) ? [donoDe(pos)] : lojas, estoque_em: em ? new Date(em).toISOString() : null,
       pares: I.reduce((t, l) => t + l.q, 0), skus: new Set(I.map((l) => l.sku)).size, itens: I.map((l) => ({ loja: l.loja, sku: l.sku, produto: l.produto, q: l.q })), obs, data_inv: dataInv, inventariado_por: quemInv, inventariado_login: quemLogin, feito_por: eu.login }; });
   await sql.begin(async (tx: any) => {
     for (const r of rows) await tx`insert into operacoes.est_inventarios (path_endereco, lojas, estoque_em, pares, skus, itens, obs, data_inv, inventariado_por, inventariado_login, lote, feito_por)
       values (${r.path_endereco}, ${r.lojas}, ${r.estoque_em}, ${r.pares}, ${r.skus}, ${tx.json(r.itens)}, ${r.obs}, ${r.data_inv}::date, ${r.inventariado_por}, ${r.inventariado_login}, ${lote}, ${r.feito_por})`;
-    await auditar(eu.login, 'estoque.inventario', P.length === 1 ? P[0] : `${P.length} endereços`, null, { posicoes: P, data: dataInv, inventariado_por: quemInv, inventariado_login: quemLogin, obs }, tx);
+    await auditar(eu.login, 'estoque.inventario', P2.length === 1 ? P2[0] : `${P2.length} endereços`, null, { posicoes: P2, data: dataInv, inventariado_por: quemInv, inventariado_login: quemLogin, obs, ja_registrados: ja }, tx);
   });
-  return { ok: true, registrados: rows.length };
+  return { ok: true, registrados: rows.length, ja_registrados: ja };
 }
 
 // ================= Gestão - Venda Funcionários (Comercial) =================
@@ -5853,6 +6093,10 @@ Deno.serve(async (req) => {
       if (difDias(ini!, fim!) > 186) throw new Erro(400, 'Período máximo de 6 meses');
       return json(await detalhadoFull(ini!, fim!, url.searchParams.get('loja')));
     }
+    if (rota === '/full/plano/estoque' && req.method === 'POST') {
+      await usuarioDaRequisicao(req, 'full_plan', 'ver');
+      return json(await estoquePlanoFull(await req.json().catch(() => ({}))));
+    }
     if (rota === '/full/catalogo' && req.method === 'GET') {
       await usuarioDaRequisicao(req, 'full_plan', 'ver');
       return json(await catalogoFull());
@@ -6039,6 +6283,18 @@ Deno.serve(async (req) => {
       await usuarioDaRequisicao(req, 'estoque', 'ver');
       return json(await visaoEST(url.searchParams.get('loja')));
     }
+    if (rota === '/estoque/rastreio' && req.method === 'GET') {
+      const eu = await usuarioDaRequisicao(req, 'estoque', 'ver');
+      return json(await rastreioEST(url.searchParams, pode(eu, 'estoque', 'editar') || pode(eu, 'pessoas', 'editar')));
+    }
+    if (rota === '/estoque/avaliacao' && req.method === 'GET') {
+      await usuarioDaRequisicao(req, 'estoque', 'ver');
+      return json(await cacheProd(`aval|${url.searchParams.toString()}`, 5 * 60e3, () => avaliacaoEST(url.searchParams)));
+    }
+    if (rota === '/estoque/avaliacao/pai' && req.method === 'GET') {
+      await usuarioDaRequisicao(req, 'estoque', 'ver');
+      return json(await avaliacaoPaiEST(url.searchParams));
+    }
     if (rota === '/estoque/busca' && req.method === 'GET') {
       await usuarioDaRequisicao(req, 'estoque', 'ver');
       return json(await buscaEST(url.searchParams.get('loja'), url.searchParams.get('q')));
@@ -6085,6 +6341,12 @@ Deno.serve(async (req) => {
     if (rota === '/estoque/inventario/itens' && req.method === 'POST') {
       await usuarioDaRequisicao(req, 'estoque', 'ver');
       return json(await itensInventarioEST(await req.json().catch(() => ({}))));
+    }
+    if (rota === '/estoque/inventario/importar-seenc' && req.method === 'POST') {
+      const eu = await usuarioDaRequisicao(req, 'estoque', 'editar'), b = await req.json().catch(() => ({})) as Record<string, unknown>, h = hojeBRT();
+      const de = ehDia(b.de) ? String(b.de) : addDias(h, -30), ate = ehDia(b.ate) ? String(b.ate) : h;
+      if (de > ate || difDias(de, ate) > 92) throw new Erro(400, 'Período inválido (até 93 dias)');
+      return json(await importarInvSeencEST(de, ate, eu.login));
     }
     if (rota === '/estoque/inventario' && req.method === 'POST') {
       const eu = await usuarioDaRequisicao(req, 'estoque', 'editar');
@@ -6308,6 +6570,14 @@ Deno.serve(async (req) => {
       }
       const leveQ = url.searchParams.get('leve') === '1';
       return json(await indicadoresProc(String(url.searchParams.get('proc') || ''), ini!, fim!, loja, porPessoa, url.searchParams.get('bloco'), url.searchParams.get('operador'), leveQ, url.searchParams.get('base')));
+    }
+    if (rota === '/separacao/ritmo' && req.method === 'GET') {
+      const eu = await usuarioDaRequisicao(req, 'produtividade', 'ver');
+      const ini = url.searchParams.get('ini'), fim = url.searchParams.get('fim');
+      if (!dataValida(ini) || !dataValida(fim) || difDias(ini!, fim!) < 0) throw new Erro(400, 'Período inválido');
+      if (difDias(ini!, fim!) > 62) throw new Erro(400, 'Período máximo de 63 dias');
+      const porPessoa = pode(eu, 'produtividade', 'editar') || pode(eu, 'pessoas', 'editar');
+      return json(await ritmoSeparacao(ini!, fim!, String(url.searchParams.get('loja') || 'DIGOS'), String(url.searchParams.get('base') || 'cross'), url.searchParams.get('dia'), porPessoa));
     }
     // ---- Desempenho do time (fichas). Ranking e ficha individual: só quem vê pessoa a pessoa (gestão e líderes); equipe: todos da tela
     if (rota === '/desempenho' && req.method === 'GET') {
