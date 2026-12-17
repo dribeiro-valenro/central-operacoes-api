@@ -6007,6 +6007,172 @@ Deno.serve(async (req) => {
       if (rota === '/seenc/carga/fim') return json(await fimCargaSeenc(eu, corpo));
       if (rota === '/seenc/carga/excluir') return json(await excluirCargaSeenc(eu, corpo));
     }
+    if (rota === '/vendafunc' && req.method === 'GET') {
+      const eu = await usuarioDaRequisicao(req);
+      if (ORDEM_NIVEL[eu.permissoes.vendafunc || 'nenhum'] < 1 && ORDEM_NIVEL[eu.permissoes.vendafunc_fin || 'nenhum'] < 1) throw new Erro(403, 'Seu acesso não inclui esta área');
+      return json(await listarVF(eu, Math.min(365, Math.max(1, Number(url.searchParams.get('dias')) || 30))));
+    }
+    if (rota === '/vendafunc/estoque' && req.method === 'GET') {
+      await usuarioDaRequisicao(req, 'vendafunc', 'gerir');
+      return json(await estoqueVF(String(url.searchParams.get('loja') || ''), String(url.searchParams.get('q') || '')));
+    }
+    if (rota === '/vendafunc/salvar' && req.method === 'POST') {
+      const eu = await usuarioDaRequisicao(req, 'vendafunc', 'gerir');
+      return json(await salvarVF(eu, await req.json().catch(() => ({}))));
+    }
+    if (rota === '/vendafunc/status' && req.method === 'POST') {
+      const eu = await usuarioDaRequisicao(req, 'vendafunc', 'editar');
+      return json(await statusVF(eu, await req.json().catch(() => ({}))));
+    }
+    if (rota === '/vendafunc/financeiro' && req.method === 'GET') {
+      await usuarioDaRequisicao(req, 'vendafunc_fin', 'ver');
+      const de = ehDia(url.searchParams.get('de')) ? String(url.searchParams.get('de')) : addDias(hojeBRT(), -30);
+      const ate = ehDia(url.searchParams.get('ate')) ? String(url.searchParams.get('ate')) : addDias(hojeBRT(), 30);
+      return json(await financeiroVF(de, ate));
+    }
+    if (rota === '/insumos' && req.method === 'GET') {
+      await usuarioDaRequisicao(req, 'insumos', 'ver');
+      return json(await listarIns());
+    }
+    if (rota === '/insumos/item' && req.method === 'GET') {
+      await usuarioDaRequisicao(req, 'insumos', 'ver');
+      return json(await itemGetIns(url.searchParams.get('id'), url.searchParams.get('codigo')));
+    }
+    if (rota === '/insumos/item' && req.method === 'POST') {
+      const eu = await usuarioDaRequisicao(req, 'insumos', 'gerir');
+      return json(await salvarItemIns(eu, await req.json().catch(() => ({}))));
+    }
+    if (rota === '/insumos/mov' && req.method === 'POST') {
+      const eu = await usuarioDaRequisicao(req, 'insumos', 'editar');
+      return json(await lancarIns(eu, await req.json().catch(() => ({}))));
+    }
+    if (rota === '/insumos/nf' && req.method === 'POST') {
+      const eu = await usuarioDaRequisicao(req, 'insumos', 'editar');
+      return json(await lancarNfIns(eu, await req.json().catch(() => ({}))));
+    }
+    if ((rota === '/insumos/mov/excluir' || rota === '/insumos/desfazer') && req.method === 'POST') {
+      const eu = await usuarioDaRequisicao(req, 'insumos', 'gerir');
+      return json(await excluirMovIns(eu, await req.json().catch(() => ({}))));
+    }
+    if (rota === '/insumos/mov/editar' && req.method === 'POST') {
+      const eu = await usuarioDaRequisicao(req, 'insumos', 'gerir');
+      return json(await editarMovIns(eu, await req.json().catch(() => ({}))));
+    }
+    if (rota === '/insumos/nf' && req.method === 'GET') {
+      await usuarioDaRequisicao(req, 'insumos', 'ver');
+      return json(await nfGetIns(url.searchParams.get('nf'), url.searchParams.get('fornecedor')));
+    }
+    if (rota === '/insumos/nf/editar' && req.method === 'POST') {
+      const eu = await usuarioDaRequisicao(req, 'insumos', 'gerir');
+      return json(await editarNfIns(eu, await req.json().catch(() => ({}))));
+    }
+    if (rota === '/insumos/movs' && req.method === 'GET') {
+      await usuarioDaRequisicao(req, 'insumos', 'ver');
+      const h = hojeBRT(), d = (v: string | null, p: string) => ehDia(v) ? String(v) : p;
+      const de = d(url.searchParams.get('de'), addDias(h, -30)), ate = d(url.searchParams.get('ate'), h);
+      if (de > ate) throw new Erro(400, 'Período inválido');
+      const tp = url.searchParams.get('tipo'); return json(await movsIns(de, ate, ['entrada', 'saida', 'inventario'].includes(String(tp)) ? String(tp) : null));
+    }
+    if (rota === '/estoque' && req.method === 'GET') {
+      await usuarioDaRequisicao(req, 'estoque', 'ver');
+      return json(await visaoEST(url.searchParams.get('loja')));
+    }
+    if (rota === '/estoque/rastreio' && req.method === 'GET') {
+      const eu = await usuarioDaRequisicao(req, 'estoque', 'ver');
+      return json(await rastreioEST(url.searchParams, pode(eu, 'estoque', 'editar') || pode(eu, 'pessoas', 'editar')));
+    }
+    if (rota === '/estoque/avaliacao' && req.method === 'GET') {
+      await usuarioDaRequisicao(req, 'estoque', 'ver');
+      return json(await cacheProd(`aval|${url.searchParams.toString()}`, 5 * 60e3, () => avaliacaoEST(url.searchParams)));
+    }
+    if (rota === '/estoque/avaliacao/pai' && req.method === 'GET') {
+      await usuarioDaRequisicao(req, 'estoque', 'ver');
+      return json(await avaliacaoPaiEST(url.searchParams));
+    }
+    if (rota === '/estoque/busca' && req.method === 'GET') {
+      await usuarioDaRequisicao(req, 'estoque', 'ver');
+      return json(await buscaEST(url.searchParams.get('loja'), url.searchParams.get('q')));
+    }
+    if (rota === '/estoque/enderecos' && req.method === 'POST') {
+      await usuarioDaRequisicao(req, 'estoque', 'ver');
+      return json(await enderecosEST(await req.json().catch(() => ({}))));
+    }
+    if (rota === '/estoque/mapa' && req.method === 'GET') {
+      await usuarioDaRequisicao(req, 'estoque', 'ver');
+      return json(await mapaEST(url.searchParams.get('bloco') || '1', url.searchParams.get('full') === '1'));
+    }
+    if (rota === '/estoque/bloqueio' && req.method === 'POST') {
+      const eu = await usuarioDaRequisicao(req, 'estoque', 'editar');
+      return json(await bloqueioEST(eu, await req.json().catch(() => ({}))));
+    }
+    if (rota === '/estoque/bloqueio/liberar' && req.method === 'POST') {
+      const eu = await usuarioDaRequisicao(req, 'estoque', 'editar');
+      return json(await desbloqueioEST(eu, await req.json().catch(() => ({}))));
+    }
+    if (rota === '/estoque/marca' && req.method === 'POST') {
+      const eu = await usuarioDaRequisicao(req, 'estoque', 'editar');
+      return json(await marcaEST(eu, await req.json().catch(() => ({}))));
+    }
+    if (rota === '/estoque/capacidade' && req.method === 'POST') {
+      const eu = await usuarioDaRequisicao(req, 'estoque', 'editar');
+      return json(await capEST(eu, await req.json().catch(() => ({}))));
+    }
+    if (rota === '/estoque/inventarios' && req.method === 'GET') {
+      await usuarioDaRequisicao(req, 'estoque', 'ver');
+      const h = hojeBRT(), d = (v: string | null, p: string) => ehDia(v) ? String(v) : p;
+      const de = d(url.searchParams.get('de'), addDias(h, -30)), ate = d(url.searchParams.get('ate'), h);
+      if (de > ate) throw new Erro(400, 'Período inválido');
+      return json(await inventariosEST(de, ate));
+    }
+    if (rota === '/estoque/inventario/editar' && req.method === 'POST') {
+      const eu = await usuarioDaRequisicao(req, 'estoque', 'editar');
+      return json(await editarInventarioEST(eu, await req.json().catch(() => ({}))));
+    }
+    if (rota === '/estoque/inventario/excluir' && req.method === 'POST') {
+      const eu = await usuarioDaRequisicao(req, 'estoque', 'editar');
+      return json(await excluirInventarioEST(eu, await req.json().catch(() => ({}))));
+    }
+    if (rota === '/estoque/inventario/itens' && req.method === 'POST') {
+      await usuarioDaRequisicao(req, 'estoque', 'ver');
+      return json(await itensInventarioEST(await req.json().catch(() => ({}))));
+    }
+    if (rota === '/estoque/inventario/importar-seenc' && req.method === 'POST') {
+      const eu = await usuarioDaRequisicao(req, 'estoque', 'editar'), b = await req.json().catch(() => ({})) as Record<string, unknown>, h = hojeBRT();
+      const de = ehDia(b.de) ? String(b.de) : addDias(h, -30), ate = ehDia(b.ate) ? String(b.ate) : h;
+      if (de > ate || difDias(de, ate) > 92) throw new Erro(400, 'Período inválido (até 93 dias)');
+      return json(await importarInvSeencEST(de, ate, eu.login));
+    }
+    if (rota === '/estoque/inventario' && req.method === 'POST') {
+      const eu = await usuarioDaRequisicao(req, 'estoque', 'editar');
+      return json(await inventarioEST(eu, await req.json().catch(() => ({}))));
+    }
+    if (rota === '/vendafunc/resumo' && req.method === 'GET') {
+      await usuarioDaRequisicao(req, 'vendafunc_fin', 'ver');
+      const mes = (v: string | null, d: string) => /^\d{4}-(0[1-9]|1[0-2])$/.test(String(v || '')) ? String(v) : d;
+      const h = hojeBRT(), ate = mes(url.searchParams.get('ate'), h.slice(0, 7)), de = mes(url.searchParams.get('de'), addDias(h.slice(0, 7) + '-01', -150).slice(0, 7));
+      if (de > ate) throw new Erro(400, 'O mês inicial é depois do final');
+      return json(await resumoVF(de, ate));
+    }
+    if (rota === '/vendafunc/nf' && req.method === 'POST') {
+      const eu = await usuarioDaRequisicao(req);
+      return json(await nfVF(eu, await req.json().catch(() => ({}))));
+    }
+    if (rota === '/vendafunc/legado' && req.method === 'GET') {
+      await usuarioDaRequisicao(req, 'vendafunc_fin', 'ver');
+      return json(await legadoGetVF(Number(url.searchParams.get('id'))));
+    }
+    if (rota === '/vendafunc/legado/editar' && req.method === 'POST') {
+      const eu = await usuarioDaRequisicao(req, 'vendafunc_fin', 'editar');
+      return json(await legadoEditarVF(eu, await req.json().catch(() => ({}))));
+    }
+    if (rota === '/vendafunc/legado' && req.method === 'POST') {
+      const eu = await usuarioDaRequisicao(req, 'vendafunc_fin', 'editar');
+      return json(await legadoVF(eu, await req.json().catch(() => ({}))));
+    }
+    if (rota === '/vendafunc/baixa' && req.method === 'POST') {
+      const eu = await usuarioDaRequisicao(req, 'vendafunc_fin', 'editar');
+      return json(await baixaVF(eu, await req.json().catch(() => ({}))));
+    }
     if (rota === '/ressuprimento' && req.method === 'GET') {
       await usuarioDaRequisicao(req, 'ressuprimento', 'ver');
       return json(await calcularRS(String(url.searchParams.get('loja') || 'DIGOS'), Number(url.searchParams.get('dias')) || null, url.searchParams.get('base'), url.searchParams.get('full') === '1'));
