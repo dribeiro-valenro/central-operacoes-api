@@ -5101,8 +5101,12 @@ async function salvarFolhaPonto(eu: Usuario, b: Record<string, unknown>) {
         periodo_ini = least(operacoes.ponto_folhas.periodo_ini, excluded.periodo_ini), periodo_fim = greatest(operacoes.ponto_folhas.periodo_fim, excluded.periodo_fim),
         arquivo = excluded.arquivo, enviado_em = now(), enviado_por = excluded.enviado_por`;
     await tx`delete from operacoes.ponto_batidas where pessoa = ${pessoa} and dia between ${ini}::date and ${fim}::date`;
+    // via jsonb_to_recordset: o postgres.js 3.4 manda boolean[] como boolean e o banco recusa (42804)
     for (let i = 0; i < rows.length; i += 500)
-      await tx`insert into operacoes.ponto_batidas ${tx(rows.slice(i, i + 500) as never, 'pessoa', 'dia', 'batidas', 'manuais', 'ocorrencia', 'trabalhadas_min', 'abono_min', 'previstas_min', 'saldo_min')}`;
+      await tx`insert into operacoes.ponto_batidas (pessoa, dia, batidas, manuais, ocorrencia, trabalhadas_min, abono_min, previstas_min, saldo_min)
+        select pessoa, dia, coalesce(batidas, '{}'), coalesce(manuais, '{}'), ocorrencia, trabalhadas_min, abono_min, previstas_min, saldo_min
+        from jsonb_to_recordset(${tx.json(rows.slice(i, i + 500) as never)}::jsonb) as x(pessoa text, dia date, batidas text[], manuais boolean[], ocorrencia text,
+          trabalhadas_min int, abono_min int, previstas_min int, saldo_min int)`;
   });
   await auditar(eu.login, 'ponto.folha', pessoa, null, { ini, fim, dias: rows.length, arquivo: b.arquivo });
   CACHE_PROD.forEach((_, k) => { if (k.startsWith('desemp|')) CACHE_PROD.delete(k); });
@@ -6601,6 +6605,8 @@ Deno.serve(async (req) => {
     if (!(e instanceof Erro) && code === '23514') return json({ error: 'Algum campo está com valor fora do permitido. Confira e tente de novo.' }, 400);
     const status = e instanceof Erro ? e.status : 500;
     if (status === 500) console.error(e);
-    return json({ error: e instanceof Erro ? e.message : 'Erro interno' }, status);
+    // código do Postgres (ex.: 42P01 = tabela não existe → falta rodar um SQL) para diagnosticar sem abrir o log
+    const pg = !(e instanceof Erro) && /^[0-9A-Z]{5}$/.test(String(code || '')) ? ` (banco: ${code}${code === '42P01' || code === '42703' ? ' · falta rodar um SQL novo no Supabase' : ''})` : '';
+    return json({ error: e instanceof Erro ? e.message : 'Erro interno' + pg }, status);
   }
 });
