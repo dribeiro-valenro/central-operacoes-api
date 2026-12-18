@@ -50,3 +50,16 @@ create table if not exists operacoes.va_justificativas (
 );
 alter table operacoes.va_justificativas enable row level security;
 revoke all on operacoes.va_justificativas from public, anon, authenticated;
+
+-- 79c · 18/12: conferência física do endereço sugerido para troca (o estoque ainda está em inventário: nem todo saldo é real)
+create table if not exists operacoes.va_conferencias (
+  loja   text not null,
+  pos    text not null,
+  sku    text not null,
+  existe boolean not null,
+  por    text,
+  em     timestamptz not null default now(),
+  primary key (loja, pos, sku)
+);
+alter table operacoes.va_conferencias enable row level security;
+revoke all on operacoes.va_conferencias from public, anon, authenticated;
