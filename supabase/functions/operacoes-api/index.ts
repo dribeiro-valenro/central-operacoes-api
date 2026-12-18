@@ -3636,10 +3636,13 @@ async function buscaEAN(qRaw: unknown) {
 // Agora quem marca a hora é o pg_cron do Supabase (pontual) e o portal: chamam esta função, que dispara o workflow pela API do GitHub
 // (workflow_dispatch começa em segundos). Segredo: GITHUB_ROBO_TOKEN = token fine-grained SÓ do repositório robo-seenc, permissão Actions: Read and write.
 const ROBO_REPO = 'dribeiro-valenro/robo-seenc';
-const DISPAROS_ROBO: Record<string, { arquivo: string; inputs: Record<string, string>; nome: string }> = {
+// depois: outro disparo feito logo em seguida (os dois workflows têm concurrency "robo-seenc": o segundo espera o primeiro terminar, sem dois logins ao mesmo tempo)
+const DISPAROS_ROBO: Record<string, { arquivo: string; inputs: Record<string, string>; nome: string; depois?: string }> = {
   ressuprimento: { arquivo: 'seenc.yml', nome: 'estoque + separações de hoje (ressuprimento)', inputs: { modo: 'completo', acoes: 'parcial', periodo: 'hoje', lojas: 'DIGOS,CACAL,DROSA' } },
   fechamento: { arquivo: 'seenc.yml', nome: 'fechamento do dia (todas as ações)', inputs: { modo: 'completo', acoes: 'todas', periodo: 'hoje', lojas: 'DIGOS,CACAL,DROSA' } },
   estoque: { arquivo: 'estoque.yml', nome: 'estoque por posição', inputs: { modo: 'estoque', lojas: 'DIGOS,CACAL,DROSA' } },
+  // 18/12: botão "Inventários + estoque" da Gestão - Estoque: inventários de hoje (viram fichas sozinhos) e, em seguida, o estoque
+  inventario: { arquivo: 'seenc.yml', nome: 'inventários de hoje + estoque', inputs: { modo: 'completo', acoes: 'Inventários', periodo: 'hoje', lojas: 'DIGOS,CACAL,DROSA' }, depois: 'estoque' },
 };
 async function dispararRobo(tipo: string, por: string) {
   const d = DISPAROS_ROBO[tipo]; if (!d) throw new Erro(400, 'Tipo de disparo inválido');
@@ -3658,6 +3661,8 @@ async function dispararRobo(tipo: string, por: string) {
   } catch (e) { erro = `sem resposta do GitHub (${(e as Error).name})`; }
   await sql`insert into operacoes.robo_disparos (tipo, por, ok, erro) values (${tipo}, ${por}, ${ok}, ${erro})`;
   if (!ok) throw new Erro(502, `Não consegui disparar o robô: ${erro}`);
+  if (d.depois) { const r2 = await dispararRobo(d.depois, por).catch((e) => ({ ok: false, erro: (e as Error).message }));
+    return { ok: true, nome: d.nome, depois: r2 }; }
   return { ok: true, nome: d.nome };
 }
 async function ultimosDisparos() {
@@ -6311,7 +6316,7 @@ Deno.serve(async (req) => {
       const b = await req.json().catch(() => ({}));
       if (seg && hdr && hdr === seg) return json(await dispararRobo(String(b.tipo || ''), 'agendamento'));
       const eu = await usuarioComAlguma(req, [['estoque', 'editar'], ['ressuprimento', 'editar']]);
-      if (!['ressuprimento', 'estoque'].includes(String(b.tipo))) throw new Erro(400, 'Pela tela só dá para pedir o estoque ou o ressuprimento');
+      if (!['ressuprimento', 'estoque', 'inventario'].includes(String(b.tipo))) throw new Erro(400, 'Pela tela só dá para pedir o estoque, os inventários ou o ressuprimento');
       return json(await dispararRobo(String(b.tipo), eu.login));
     }
     if (rota === '/robo/disparos' && req.method === 'GET') {
