@@ -47,6 +47,9 @@
 //   GET  /vendafunc · /vendafunc/estoque?loja&q · /vendafunc/financeiro?de&ate · /vendafunc/resumo?de=AAAA-MM&ate=AAAA-MM   Venda Funcionários (quadro, estoque para escolher o par, parcelas)
 //   POST /vendafunc/salvar · /vendafunc/status {id, status: separado|entregue|cancelado|voltar} · /vendafunc/baixa {parcela_id, pago_em, valor | estornar}
 //   GET  /vendas-abertas?loja=todas|DIGOS   vendas Coleta/Flex do marketplace ainda a enviar × saldo físico do Seenc (vendas_abertas: ver)
+//   POST /vendas-abertas/tratativa {acao, canal, loja, pedido, sku, ...}   pedido sem estoque: cancelar | trocar (vendas_trat editar) · cancelado (vendas_trat editar)
+//        · separado | devolver (vendas_abertas editar) · voltar (vendas_trat editar) — quadro Comercial → Logística
+//   POST /vendas-abertas/zerar {loja, sku, sistema: omie|mkt, feito} — estoque zerado no OMIE / no marketplace (vendas_trat ou vendas_abertas editar)
 //   POST /vendas-abertas/conferir {loja, pos, sku, existe: true|false|null} (editar) — confirma no físico o endereço sugerido para troca
 //   POST /vendas-abertas/justificativa {loja, sku, texto} (editar) · a lista traz também sugestões de troca (mesmo modelo, nº igual/+1) para o que não tem estoque
 //   POST /vendas-abertas/upload {canal, loja, gerado_em, arquivo, itens[≤5000], resumo}   relatório de vendas do ML, só colunas sem dado do comprador (editar)
@@ -134,6 +137,7 @@ const TELAS: Record<string, { nome: string; grupo: string; niveis: string[] }> =
   ponto:         { nome: 'Apontamentos de ponto', grupo: 'Gestão do time', niveis: ['ver', 'editar', 'gerir'] },
   alocacao:      { nome: 'Alocação do time', grupo: 'Gestão do time', niveis: ['ver', 'editar'] },
   mkt:           { nome: 'Marketing (Solicitações)', grupo: 'Marketing', niveis: ['ver', 'editar', 'gerir'] },
+  vendas_trat:   { nome: 'Vendas sem estoque · decisão do Comercial', grupo: 'Comercial', niveis: ['ver', 'editar'] },   // editar: decide cancelar/trocar e confirma o cancelamento
   vendas_abertas: { nome: 'Vendas a enviar (marketplaces)', grupo: 'Logística · Ferramentas', niveis: ['ver', 'editar'] },   // editar: sobe o relatório de vendas
   pesq_ean:      { nome: 'Pesquisa EAN', grupo: 'Logística · Ferramentas', niveis: ['ver', 'editar'] },   // ver: bipar e consultar · editar: subir o cadastro de produtos
   transf:        { nome: 'Gestão - Transferências', grupo: 'Logística · Ferramentas', niveis: ['ver', 'editar', 'gerir'] },   // editar: lança e avança etapas · gerir: cancela e volta etapa
@@ -143,13 +147,13 @@ const TELAS: Record<string, { nome: string; grupo: string; niveis: string[] }> =
 };
 // O que cada perfil recebe por padrão
 const MODELOS: Record<string, Record<string, string>> = {
-  admin:       { vendas_abertas: 'editar', insumos: 'gerir', estoque: 'editar', vendafunc: 'gerir', vendafunc_fin: 'editar', separacao: 'editar', ressuprimento: 'editar', produtividade: 'editar', full: 'gerir', full_plan: 'gerir', full_comercial: 'editar',  cross: 'gerir',  abandono: 'gerir',  layout: 'editar',  seenc: 'editar',  mkt: 'gerir', transf: 'gerir', pesq_ean: 'editar',  motoristas: 'editar', ponto: 'gerir', alocacao: 'editar',  pessoas: 'editar' },
-  lider:       { vendas_abertas: 'editar', insumos: 'gerir', estoque: 'editar', vendafunc: 'editar', vendafunc_fin: 'nenhum', separacao: 'ver', ressuprimento: 'editar', produtividade: 'editar', full: 'gerir', full_plan: 'gerir', full_comercial: 'ver',  cross: 'gerir',  abandono: 'gerir',  layout: 'ver',  seenc: 'ver',  mkt: 'gerir', transf: 'gerir', pesq_ean: 'editar',  motoristas: 'editar', ponto: 'editar', alocacao: 'editar', pessoas: 'nenhum' },
+  admin:       { vendas_trat: 'editar', vendas_abertas: 'editar', insumos: 'gerir', estoque: 'editar', vendafunc: 'gerir', vendafunc_fin: 'editar', separacao: 'editar', ressuprimento: 'editar', produtividade: 'editar', full: 'gerir', full_plan: 'gerir', full_comercial: 'editar',  cross: 'gerir',  abandono: 'gerir',  layout: 'editar',  seenc: 'editar',  mkt: 'gerir', transf: 'gerir', pesq_ean: 'editar',  motoristas: 'editar', ponto: 'gerir', alocacao: 'editar',  pessoas: 'editar' },
+  lider:       { vendas_trat: 'ver', vendas_abertas: 'editar', insumos: 'gerir', estoque: 'editar', vendafunc: 'editar', vendafunc_fin: 'nenhum', separacao: 'ver', ressuprimento: 'editar', produtividade: 'editar', full: 'gerir', full_plan: 'gerir', full_comercial: 'ver',  cross: 'gerir',  abandono: 'gerir',  layout: 'ver',  seenc: 'ver',  mkt: 'gerir', transf: 'gerir', pesq_ean: 'editar',  motoristas: 'editar', ponto: 'editar', alocacao: 'editar', pessoas: 'nenhum' },
   // Analista: opera as ferramentas e vê os indicadores; não gerencia gente nem exclui registros
-  analista:    { vendas_abertas: 'editar', insumos: 'editar', estoque: 'ver', vendafunc: 'ver', vendafunc_fin: 'nenhum', separacao: 'ver', ressuprimento: 'ver', produtividade: 'ver',    full: 'editar', full_plan: 'editar', full_comercial: 'nenhum', cross: 'editar', abandono: 'editar',  layout: 'nenhum',  seenc: 'nenhum',  mkt: 'ver', transf: 'editar', pesq_ean: 'editar', motoristas: 'editar', ponto: 'nenhum', alocacao: 'nenhum', pessoas: 'nenhum' },
-  operacional: { vendas_abertas: 'ver', insumos: 'editar', estoque: 'editar', vendafunc: 'editar', vendafunc_fin: 'nenhum', separacao: 'nenhum', ressuprimento: 'ver', produtividade: 'nenhum', full: 'editar', full_plan: 'nenhum', full_comercial: 'nenhum', cross: 'editar', abandono: 'editar',  layout: 'nenhum',  seenc: 'nenhum',  mkt: 'gerir', transf: 'editar', pesq_ean: 'ver', motoristas: 'editar', ponto: 'nenhum', alocacao: 'nenhum', pessoas: 'nenhum' },
+  analista:    { vendas_trat: 'ver', vendas_abertas: 'editar', insumos: 'editar', estoque: 'ver', vendafunc: 'ver', vendafunc_fin: 'nenhum', separacao: 'ver', ressuprimento: 'ver', produtividade: 'ver',    full: 'editar', full_plan: 'editar', full_comercial: 'nenhum', cross: 'editar', abandono: 'editar',  layout: 'nenhum',  seenc: 'nenhum',  mkt: 'ver', transf: 'editar', pesq_ean: 'editar', motoristas: 'editar', ponto: 'nenhum', alocacao: 'nenhum', pessoas: 'nenhum' },
+  operacional: { vendas_trat: 'nenhum', vendas_abertas: 'ver', insumos: 'editar', estoque: 'editar', vendafunc: 'editar', vendafunc_fin: 'nenhum', separacao: 'nenhum', ressuprimento: 'ver', produtividade: 'nenhum', full: 'editar', full_plan: 'nenhum', full_comercial: 'nenhum', cross: 'editar', abandono: 'editar',  layout: 'nenhum',  seenc: 'nenhum',  mkt: 'gerir', transf: 'editar', pesq_ean: 'ver', motoristas: 'editar', ponto: 'nenhum', alocacao: 'nenhum', pessoas: 'nenhum' },
   // RH: só o ponto (o resto, se precisar, entra como exceção na pessoa)
-  rh:          { vendas_abertas: 'nenhum', insumos: 'nenhum', estoque: 'nenhum', vendafunc: 'nenhum', vendafunc_fin: 'nenhum', separacao: 'nenhum', ressuprimento: 'nenhum', produtividade: 'nenhum', full: 'nenhum', full_plan: 'nenhum', full_comercial: 'nenhum', cross: 'nenhum', abandono: 'nenhum',  layout: 'nenhum',  seenc: 'nenhum',  mkt: 'nenhum', transf: 'nenhum', pesq_ean: 'nenhum', motoristas: 'nenhum', ponto: 'gerir', alocacao: 'nenhum',  pessoas: 'nenhum' },
+  rh:          { vendas_trat: 'nenhum', vendas_abertas: 'nenhum', insumos: 'nenhum', estoque: 'nenhum', vendafunc: 'nenhum', vendafunc_fin: 'nenhum', separacao: 'nenhum', ressuprimento: 'nenhum', produtividade: 'nenhum', full: 'nenhum', full_plan: 'nenhum', full_comercial: 'nenhum', cross: 'nenhum', abandono: 'nenhum',  layout: 'nenhum',  seenc: 'nenhum',  mkt: 'nenhum', transf: 'nenhum', pesq_ean: 'nenhum', motoristas: 'nenhum', ponto: 'gerir', alocacao: 'nenhum',  pessoas: 'nenhum' },
 };
 // ver < editar (atualizar etapas e coletas) < gerir (criar/excluir envio, mudar plano, loja, pedido, data)
 // "resumo" (só One-on-One): vê o andamento do time e o compilado anônimo, sem abrir a ficha de ninguém
@@ -257,9 +261,9 @@ async function usuarioDaRequisicao(req: Request, tela?: string, nivel = 'ver') {
 }
 
 // libera se o usuário tiver QUALQUER uma das permissões (ex.: estoque é atualizado pela Gestão - Estoque e pelo Ressuprimento)
-async function usuarioComAlguma(req: Request, opcoes: [string, string][]) {
+async function usuarioComAlguma(req: Request, opcoes: [string, string][], msg = 'Você não pode atualizar o estoque (precisa editar em Gestão - Estoque)') {
   const u = await usuarioDaRequisicao(req);
-  if (!opcoes.some(([t, n]) => ORDEM_NIVEL[u.permissoes[t] || 'nenhum'] >= ORDEM_NIVEL[n])) throw new Erro(403, 'Você não pode atualizar o estoque (precisa editar em Gestão - Estoque)');
+  if (!opcoes.some(([t, n]) => ORDEM_NIVEL[u.permissoes[t] || 'nenhum'] >= ORDEM_NIVEL[n])) throw new Erro(403, msg);
   return u;
 }
 const telasPublicas = () => Object.entries(TELAS).map(([id, t]) => ({ id, ...t }));
@@ -2496,7 +2500,9 @@ async function listarVendasAbertasVA(lojaQ: string | null) {
   // sem estoque em nenhuma loja → sugestões de troca
   const zerados = skus.filter((k) => !Object.values(estoque[k] || {}).some((v) => v.fisico > 0));
   return { lojas, cargas, itens, estoque, estoque_em: Object.fromEntries((sync as any[]).map((s) => [s.loja, s.em])),
-    separacoes_em: Object.fromEntries((sepC as any[]).map((s) => [s.loja, s.em])), justificativas: just, sugestoes: await sugestoesVA(zerados),
+    separacoes_em: Object.fromEntries((sepC as any[]).map((s) => [s.loja, s.em])), justificativas: just, sugestoes: await sugestoesVA(zerados), tratativas: await tratativasVA(lojas),
+    zerar: await sql`select loja, sku, omie_por, omie_em, mkt_por, mkt_em from operacoes.va_zerar where loja = any(${lojas}::text[])
+      and (sku = any(${skus}::text[]) or sku in (select sku from operacoes.va_tratativas where status <> 'concluido' or concluido_em > now() - interval '15 days'))`,
     janela_carteira: JANELA_CARTEIRA_VA, hoje: hojeBRT() };
 }
 // ---- sugestões de troca para o que não tem estoque em nenhuma loja (18/12, regra do Douglas):
@@ -2548,6 +2554,67 @@ async function sugestoesVA(skus: string[]) {
     o.enderecos.sort((a: any, b: any) => (a.conf?.existe === false ? 1 : 0) - (b.conf?.existe === false ? 1 : 0) || (b.conf?.existe ? 1 : 0) - (a.conf?.existe ? 1 : 0) || (b.bl4 ? 1 : 0) - (a.bl4 ? 1 : 0) || b.q - a.q);
   }
   return R;
+}
+// ---- tratativas dos pedidos sem estoque (18/12): o Comercial decide, a Logística separa e dá o OK (quadro como o das Transferências)
+async function tratativasVA(lojas: string[]) {
+  return await sql`select id, canal, loja, pedido, sku, pacote, qtd::float as qtd, forma, coleta_dia::text as coleta_dia, status, zerar, resultado, sku_troca, endereco, obs,
+      decidido_por, decidido_em, separado_por, separado_em, concluido_por, concluido_em, devolvido_por, devolvido_em, motivo_devolucao, atualizado_em
+    from operacoes.va_tratativas where loja = any(${lojas}::text[]) and (status <> 'concluido' or concluido_em > now() - interval '15 days') order by id` as any[];
+}
+async function tratativaVA(eu: Usuario, b: any) {
+  const acao = String(b.acao || ''), canal = String(b.canal || 'meli'), loja = String(b.loja || '').toUpperCase();
+  const pedido = String(b.pedido || '').trim().slice(0, 30), sku = String(b.sku || '').trim().toUpperCase().slice(0, 80);
+  if (!LOJAS_VA.includes(loja) || !CANAIS_VA.includes(canal) || !pedido || !sku) throw new Erro(400, 'Pedido inválido');
+  const com = pode(eu, 'vendas_trat', 'editar'), log = pode(eu, 'vendas_abertas', 'editar');
+  const txt = (v: unknown, n: number) => { const x = String(v ?? '').trim(); return x ? x.slice(0, n) : null; };
+  return await sql.begin(async (tx: any) => {
+    const [a] = await tx`select * from operacoes.va_tratativas where canal = ${canal} and loja = ${loja} and pedido = ${pedido} and sku = ${sku} for update`;
+    const st = a?.status || 'aguardando';
+    const exige = (ok: boolean, msg: string) => { if (!ok) throw new Erro(403, msg); };
+    const etapa = (...v: string[]) => { if (!v.includes(st)) throw new Erro(409, `Este pedido já mudou de etapa (agora: ${st}). Recarregue a tela.`); };
+    let r: any;
+    // etapa "Zerar estoque": com o SKU marcado para zerar, só cancela/separa depois de zerado no OMIE e no marketplace
+    const zerado = async () => { if (!a?.zerar) return; const [z] = await tx`select omie_em, mkt_em from operacoes.va_zerar where loja = ${loja} and sku = ${sku}`;
+      if (!z?.omie_em || !z?.mkt_em) throw new Erro(409, `Antes, zere o estoque deste SKU ${!z?.omie_em && !z?.mkt_em ? 'no OMIE e no marketplace' : !z?.omie_em ? 'no OMIE' : 'no marketplace'} (etapa Zerar estoque).`); };
+    if (acao === 'cancelar' || acao === 'trocar') {
+      exige(com, 'Só o Comercial (Vendas sem estoque · editar) decide'); etapa('aguardando');
+      const troca = acao === 'trocar' ? txt(b.sku_troca, 80)?.toUpperCase() : null; if (acao === 'trocar' && !troca) throw new Erro(400, 'Escolha a opção de troca');
+      const foto = { pacote: txt(b.pacote, 30), qtd: Number(b.qtd) || null, forma: ['coleta', 'flex'].includes(String(b.forma)) ? String(b.forma) : null, coleta: /^\d{4}-\d{2}-\d{2}$/.test(String(b.coleta_dia || '')) ? String(b.coleta_dia) : null };
+      const novo = acao === 'cancelar' ? 'cancelar' : 'separar', zerar = b.zerar === true;
+      [r] = a ? await tx`update operacoes.va_tratativas set status = ${novo}, zerar = ${zerar}, resultado = null, sku_troca = ${troca}, endereco = ${txt(b.endereco, 120)}, obs = ${txt(b.obs, 500)},
+            decidido_por = ${eu.login}, decidido_em = now(), separado_por = null, separado_em = null, concluido_por = null, concluido_em = null, atualizado_em = now() where id = ${a.id} returning *`
+        : await tx`insert into operacoes.va_tratativas (canal, loja, pedido, sku, pacote, qtd, forma, coleta_dia, status, zerar, sku_troca, endereco, obs, decidido_por, decidido_em)
+            values (${canal}, ${loja}, ${pedido}, ${sku}, ${foto.pacote}, ${foto.qtd}, ${foto.forma}, ${foto.coleta}, ${novo}, ${zerar}, ${troca}, ${txt(b.endereco, 120)}, ${txt(b.obs, 500)}, ${eu.login}, now()) returning *`;
+    } else if (acao === 'cancelado') {
+      exige(com, 'Só o Comercial confirma o cancelamento'); etapa('cancelar'); await zerado();
+      [r] = await tx`update operacoes.va_tratativas set status = 'concluido', resultado = 'cancelado', concluido_por = ${eu.login}, concluido_em = now(), atualizado_em = now() where id = ${a.id} returning *`;
+    } else if (acao === 'separado') {
+      exige(log, 'Só a Logística (Vendas a enviar · editar) dá o OK da separação'); etapa('separar'); await zerado();
+      [r] = await tx`update operacoes.va_tratativas set status = 'concluido', resultado = 'trocado', separado_por = ${eu.login}, separado_em = now(), concluido_por = ${eu.login}, concluido_em = now(),
+          endereco = coalesce(${txt(b.endereco, 120)}, endereco), atualizado_em = now() where id = ${a.id} returning *`;
+    } else if (acao === 'devolver') {
+      exige(log, 'Só a Logística devolve ao Comercial'); etapa('separar');
+      const mot = txt(b.motivo, 300); if (!mot) throw new Erro(400, 'Diga o motivo (ex.: não achei o par no endereço)');
+      [r] = await tx`update operacoes.va_tratativas set status = 'aguardando', devolvido_por = ${eu.login}, devolvido_em = now(), motivo_devolucao = ${mot}, atualizado_em = now() where id = ${a.id} returning *`;
+    } else if (acao === 'voltar') {
+      exige(com, 'Só o Comercial volta a decisão'); etapa('cancelar', 'separar');
+      [r] = await tx`update operacoes.va_tratativas set status = 'aguardando', atualizado_em = now() where id = ${a.id} returning *`;
+    } else throw new Erro(400, 'Ação inválida');
+    await auditar(eu.login, `vendas_abertas.tratativa.${acao}`, `${canal}:${loja}:${pedido}:${sku}`, a ? { status: a.status, sku_troca: a.sku_troca } : null, { status: r.status, resultado: r.resultado, sku_troca: r.sku_troca }, tx);
+    return { ok: true, tratativa: { ...r, id: Number(r.id), qtd: r.qtd == null ? null : Number(r.qtd) } };
+  });
+}
+async function zerarVA(eu: Usuario, b: any) {
+  const loja = String(b.loja || '').toUpperCase(), sku = String(b.sku || '').trim().toUpperCase().slice(0, 80), sis = String(b.sistema || '');
+  if (!LOJAS_VA.includes(loja) || !sku || !['omie', 'mkt'].includes(sis)) throw new Erro(400, 'Loja, SKU ou sistema inválido');
+  const feito = b.feito !== false, por = feito ? eu.login : null;
+  const [r] = sis === 'omie'
+    ? await sql`insert into operacoes.va_zerar (loja, sku, omie_por, omie_em) values (${loja}, ${sku}, ${por}, ${feito ? sql`now()` : null})
+        on conflict (loja, sku) do update set omie_por = excluded.omie_por, omie_em = excluded.omie_em returning *`
+    : await sql`insert into operacoes.va_zerar (loja, sku, mkt_por, mkt_em) values (${loja}, ${sku}, ${por}, ${feito ? sql`now()` : null})
+        on conflict (loja, sku) do update set mkt_por = excluded.mkt_por, mkt_em = excluded.mkt_em returning *`;
+  await auditar(eu.login, `vendas_abertas.zerar.${sis}`, `${loja}:${sku}`, null, { feito });
+  return { ok: true, zerar: r };
 }
 async function conferirVA(eu: Usuario, b: any) {
   const loja = String(b.loja || '').toUpperCase(), pos = String(b.pos || '').trim().toUpperCase().slice(0, 80), sku = String(b.sku || '').trim().toUpperCase().slice(0, 80);
@@ -6332,8 +6399,16 @@ Deno.serve(async (req) => {
       return json(await baixaVF(eu, await req.json().catch(() => ({}))));
     }
     if (rota === '/vendas-abertas' && req.method === 'GET') {
-      await usuarioDaRequisicao(req, 'vendas_abertas', 'ver');
+      await usuarioComAlguma(req, [['vendas_abertas', 'ver'], ['vendas_trat', 'ver']], 'Sem acesso a Vendas a enviar');
       return json(await listarVendasAbertasVA(url.searchParams.get('loja')));
+    }
+    if (rota === '/vendas-abertas/tratativa' && req.method === 'POST') {
+      const eu = await usuarioComAlguma(req, [['vendas_trat', 'editar'], ['vendas_abertas', 'editar']], 'Sem permissão para mexer nas tratativas');
+      return json(await tratativaVA(eu, await req.json().catch(() => ({}))));
+    }
+    if (rota === '/vendas-abertas/zerar' && req.method === 'POST') {
+      const eu = await usuarioComAlguma(req, [['vendas_trat', 'editar'], ['vendas_abertas', 'editar']], 'Sem permissão para marcar o estoque zerado');
+      return json(await zerarVA(eu, await req.json().catch(() => ({}))));
     }
     if (rota === '/vendas-abertas/conferir' && req.method === 'POST') {
       const eu = await usuarioDaRequisicao(req, 'vendas_abertas', 'editar');
