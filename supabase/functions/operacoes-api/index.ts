@@ -2443,6 +2443,8 @@ const JANELA_CARTEIRA_VA = 3;   // ressuprimento: entra na carteira o que tem co
 async function subirVendasAbertasVA(eu: Usuario, b: any) {
   const canal = String(b.canal || 'meli'); if (!CANAIS_VA.includes(canal)) throw new Erro(400, 'Canal inválido');
   const loja = String(b.loja || '').toUpperCase(); if (!LOJAS_VA.includes(loja)) throw new Erro(400, 'Loja inválida');
+  // Cacal e D'Rosa vendem só no Mercado Livre: qualquer outra plataforma é Digos (18/12, Douglas)
+  if (canal !== 'meli' && loja !== 'DIGOS') throw new Erro(400, 'Fora do Mercado Livre, só a Digos vende: o relatório é sempre da Digos');
   const it = Array.isArray(b.itens) ? b.itens : []; if (it.length > 5000) throw new Erro(400, 'No máximo 5.000 itens por relatório');
   const g = b.gerado_em ? new Date(String(b.gerado_em)) : null, gerado = g && !isNaN(+g) ? g.toISOString() : null;
   const txt = (v: unknown, n: number) => { const x = String(v ?? '').trim(); return x ? x.slice(0, n) : null; };
