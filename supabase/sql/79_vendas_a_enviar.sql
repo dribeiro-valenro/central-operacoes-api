@@ -38,3 +38,15 @@ create index if not exists seenc_acoes_sep_pedido_mkt on operacoes.seenc_acoes (
 alter table operacoes.va_cargas enable row level security;
 alter table operacoes.va_itens enable row level security;
 revoke all on operacoes.va_cargas, operacoes.va_itens from public, anon, authenticated;
+
+-- 79b · 18/12 tarde: justificativa por loja × SKU (casos sem estoque, vão no resumo para o comercial)
+create table if not exists operacoes.va_justificativas (
+  loja  text not null,
+  sku   text not null,
+  texto text not null,
+  por   text,
+  em    timestamptz not null default now(),
+  primary key (loja, sku)
+);
+alter table operacoes.va_justificativas enable row level security;
+revoke all on operacoes.va_justificativas from public, anon, authenticated;
