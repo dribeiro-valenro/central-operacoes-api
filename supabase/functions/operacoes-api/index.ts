@@ -2438,7 +2438,7 @@ async function religarFormasIS() {
 // Relatório de vendas do Mercado Livre subido à mão (um por loja). O navegador lê o arquivo e manda só pedido, pacote, SKU, qtd,
 // forma (coleta/flex), situação e data da coleta: nada do comprador. Full fica de fora. Cada upload substitui a foto da loja/canal.
 // Serve para (1) achar venda sem saldo físico antes da coleta e (2) carteira do ressuprimento da Digos (o que já foi vendido e não separado).
-const CANAIS_VA = ['meli'], LOJAS_VA = ['DIGOS', 'CACAL', 'DROSA'];
+const CANAIS_VA = ['meli', 'shopee'], LOJAS_VA = ['DIGOS', 'CACAL', 'DROSA'];
 const JANELA_CARTEIRA_VA = 3;   // ressuprimento: entra na carteira o que tem coleta até hoje + 3 dias (ou sem data)
 async function subirVendasAbertasVA(eu: Usuario, b: any) {
   const canal = String(b.canal || 'meli'); if (!CANAIS_VA.includes(canal)) throw new Erro(400, 'Canal inválido');
