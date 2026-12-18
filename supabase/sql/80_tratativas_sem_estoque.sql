@@ -13,6 +13,7 @@ create table if not exists operacoes.va_tratativas (
   forma         text,
   coleta_dia    date,
   status        text not null check (status in ('aguardando', 'cancelar', 'separar', 'concluido')),
+  zerar         boolean not null default false,   -- SKU sem estoque em nenhuma loja: antes de cancelar/separar, zerar o estoque no OMIE e no marketplace
   resultado     text check (resultado in ('cancelado', 'trocado')),
   sku_troca     text,
   endereco      text,
@@ -28,3 +29,14 @@ create table if not exists operacoes.va_tratativas (
 create index if not exists va_tratativas_status on operacoes.va_tratativas (status, concluido_em);
 alter table operacoes.va_tratativas enable row level security;
 revoke all on operacoes.va_tratativas from public, anon, authenticated;
+
+-- zerar estoque no OMIE e no marketplace (por loja × SKU: vale para todos os pedidos do SKU). Etapa do quadro entre a decisão e a execução.
+create table if not exists operacoes.va_zerar (
+  loja     text not null,
+  sku      text not null,
+  omie_por text, omie_em timestamptz,
+  mkt_por  text, mkt_em  timestamptz,
+  primary key (loja, sku)
+);
+alter table operacoes.va_zerar enable row level security;
+revoke all on operacoes.va_zerar from public, anon, authenticated;

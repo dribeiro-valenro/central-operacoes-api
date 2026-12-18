@@ -49,6 +49,7 @@
 //   GET  /vendas-abertas?loja=todas|DIGOS   vendas Coleta/Flex do marketplace ainda a enviar × saldo físico do Seenc (vendas_abertas: ver)
 //   POST /vendas-abertas/tratativa {acao, canal, loja, pedido, sku, ...}   pedido sem estoque: cancelar | trocar (vendas_trat editar) · cancelado (vendas_trat editar)
 //        · separado | devolver (vendas_abertas editar) · voltar (vendas_trat editar) — quadro Comercial → Logística
+//   POST /vendas-abertas/zerar {loja, sku, sistema: omie|mkt, feito} — estoque zerado no OMIE / no marketplace (vendas_trat ou vendas_abertas editar)
 //   POST /vendas-abertas/conferir {loja, pos, sku, existe: true|false|null} (editar) — confirma no físico o endereço sugerido para troca
 //   POST /vendas-abertas/justificativa {loja, sku, texto} (editar) · a lista traz também sugestões de troca (mesmo modelo, nº igual/+1) para o que não tem estoque
 //   POST /vendas-abertas/upload {canal, loja, gerado_em, arquivo, itens[≤5000], resumo}   relatório de vendas do ML, só colunas sem dado do comprador (editar)
@@ -2500,6 +2501,8 @@ async function listarVendasAbertasVA(lojaQ: string | null) {
   const zerados = skus.filter((k) => !Object.values(estoque[k] || {}).some((v) => v.fisico > 0));
   return { lojas, cargas, itens, estoque, estoque_em: Object.fromEntries((sync as any[]).map((s) => [s.loja, s.em])),
     separacoes_em: Object.fromEntries((sepC as any[]).map((s) => [s.loja, s.em])), justificativas: just, sugestoes: await sugestoesVA(zerados), tratativas: await tratativasVA(lojas),
+    zerar: await sql`select loja, sku, omie_por, omie_em, mkt_por, mkt_em from operacoes.va_zerar where loja = any(${lojas}::text[])
+      and (sku = any(${skus}::text[]) or sku in (select sku from operacoes.va_tratativas where status <> 'concluido' or concluido_em > now() - interval '15 days'))`,
     janela_carteira: JANELA_CARTEIRA_VA, hoje: hojeBRT() };
 }
 // ---- sugestões de troca para o que não tem estoque em nenhuma loja (18/12, regra do Douglas):
@@ -2554,7 +2557,7 @@ async function sugestoesVA(skus: string[]) {
 }
 // ---- tratativas dos pedidos sem estoque (18/12): o Comercial decide, a Logística separa e dá o OK (quadro como o das Transferências)
 async function tratativasVA(lojas: string[]) {
-  return await sql`select id, canal, loja, pedido, sku, pacote, qtd::float as qtd, forma, coleta_dia::text as coleta_dia, status, resultado, sku_troca, endereco, obs,
+  return await sql`select id, canal, loja, pedido, sku, pacote, qtd::float as qtd, forma, coleta_dia::text as coleta_dia, status, zerar, resultado, sku_troca, endereco, obs,
       decidido_por, decidido_em, separado_por, separado_em, concluido_por, concluido_em, devolvido_por, devolvido_em, motivo_devolucao, atualizado_em
     from operacoes.va_tratativas where loja = any(${lojas}::text[]) and (status <> 'concluido' or concluido_em > now() - interval '15 days') order by id` as any[];
 }
@@ -2570,20 +2573,23 @@ async function tratativaVA(eu: Usuario, b: any) {
     const exige = (ok: boolean, msg: string) => { if (!ok) throw new Erro(403, msg); };
     const etapa = (...v: string[]) => { if (!v.includes(st)) throw new Erro(409, `Este pedido já mudou de etapa (agora: ${st}). Recarregue a tela.`); };
     let r: any;
+    // etapa "Zerar estoque": com o SKU marcado para zerar, só cancela/separa depois de zerado no OMIE e no marketplace
+    const zerado = async () => { if (!a?.zerar) return; const [z] = await tx`select omie_em, mkt_em from operacoes.va_zerar where loja = ${loja} and sku = ${sku}`;
+      if (!z?.omie_em || !z?.mkt_em) throw new Erro(409, `Antes, zere o estoque deste SKU ${!z?.omie_em && !z?.mkt_em ? 'no OMIE e no marketplace' : !z?.omie_em ? 'no OMIE' : 'no marketplace'} (etapa Zerar estoque).`); };
     if (acao === 'cancelar' || acao === 'trocar') {
       exige(com, 'Só o Comercial (Vendas sem estoque · editar) decide'); etapa('aguardando');
       const troca = acao === 'trocar' ? txt(b.sku_troca, 80)?.toUpperCase() : null; if (acao === 'trocar' && !troca) throw new Erro(400, 'Escolha a opção de troca');
       const foto = { pacote: txt(b.pacote, 30), qtd: Number(b.qtd) || null, forma: ['coleta', 'flex'].includes(String(b.forma)) ? String(b.forma) : null, coleta: /^\d{4}-\d{2}-\d{2}$/.test(String(b.coleta_dia || '')) ? String(b.coleta_dia) : null };
-      const novo = acao === 'cancelar' ? 'cancelar' : 'separar';
-      [r] = a ? await tx`update operacoes.va_tratativas set status = ${novo}, resultado = null, sku_troca = ${troca}, endereco = ${txt(b.endereco, 120)}, obs = ${txt(b.obs, 500)},
+      const novo = acao === 'cancelar' ? 'cancelar' : 'separar', zerar = b.zerar === true;
+      [r] = a ? await tx`update operacoes.va_tratativas set status = ${novo}, zerar = ${zerar}, resultado = null, sku_troca = ${troca}, endereco = ${txt(b.endereco, 120)}, obs = ${txt(b.obs, 500)},
             decidido_por = ${eu.login}, decidido_em = now(), separado_por = null, separado_em = null, concluido_por = null, concluido_em = null, atualizado_em = now() where id = ${a.id} returning *`
-        : await tx`insert into operacoes.va_tratativas (canal, loja, pedido, sku, pacote, qtd, forma, coleta_dia, status, sku_troca, endereco, obs, decidido_por, decidido_em)
-            values (${canal}, ${loja}, ${pedido}, ${sku}, ${foto.pacote}, ${foto.qtd}, ${foto.forma}, ${foto.coleta}, ${novo}, ${troca}, ${txt(b.endereco, 120)}, ${txt(b.obs, 500)}, ${eu.login}, now()) returning *`;
+        : await tx`insert into operacoes.va_tratativas (canal, loja, pedido, sku, pacote, qtd, forma, coleta_dia, status, zerar, sku_troca, endereco, obs, decidido_por, decidido_em)
+            values (${canal}, ${loja}, ${pedido}, ${sku}, ${foto.pacote}, ${foto.qtd}, ${foto.forma}, ${foto.coleta}, ${novo}, ${zerar}, ${troca}, ${txt(b.endereco, 120)}, ${txt(b.obs, 500)}, ${eu.login}, now()) returning *`;
     } else if (acao === 'cancelado') {
-      exige(com, 'Só o Comercial confirma o cancelamento'); etapa('cancelar');
+      exige(com, 'Só o Comercial confirma o cancelamento'); etapa('cancelar'); await zerado();
       [r] = await tx`update operacoes.va_tratativas set status = 'concluido', resultado = 'cancelado', concluido_por = ${eu.login}, concluido_em = now(), atualizado_em = now() where id = ${a.id} returning *`;
     } else if (acao === 'separado') {
-      exige(log, 'Só a Logística (Vendas a enviar · editar) dá o OK da separação'); etapa('separar');
+      exige(log, 'Só a Logística (Vendas a enviar · editar) dá o OK da separação'); etapa('separar'); await zerado();
       [r] = await tx`update operacoes.va_tratativas set status = 'concluido', resultado = 'trocado', separado_por = ${eu.login}, separado_em = now(), concluido_por = ${eu.login}, concluido_em = now(),
           endereco = coalesce(${txt(b.endereco, 120)}, endereco), atualizado_em = now() where id = ${a.id} returning *`;
     } else if (acao === 'devolver') {
@@ -2597,6 +2603,18 @@ async function tratativaVA(eu: Usuario, b: any) {
     await auditar(eu.login, `vendas_abertas.tratativa.${acao}`, `${canal}:${loja}:${pedido}:${sku}`, a ? { status: a.status, sku_troca: a.sku_troca } : null, { status: r.status, resultado: r.resultado, sku_troca: r.sku_troca }, tx);
     return { ok: true, tratativa: { ...r, id: Number(r.id), qtd: r.qtd == null ? null : Number(r.qtd) } };
   });
+}
+async function zerarVA(eu: Usuario, b: any) {
+  const loja = String(b.loja || '').toUpperCase(), sku = String(b.sku || '').trim().toUpperCase().slice(0, 80), sis = String(b.sistema || '');
+  if (!LOJAS_VA.includes(loja) || !sku || !['omie', 'mkt'].includes(sis)) throw new Erro(400, 'Loja, SKU ou sistema inválido');
+  const feito = b.feito !== false, por = feito ? eu.login : null;
+  const [r] = sis === 'omie'
+    ? await sql`insert into operacoes.va_zerar (loja, sku, omie_por, omie_em) values (${loja}, ${sku}, ${por}, ${feito ? sql`now()` : null})
+        on conflict (loja, sku) do update set omie_por = excluded.omie_por, omie_em = excluded.omie_em returning *`
+    : await sql`insert into operacoes.va_zerar (loja, sku, mkt_por, mkt_em) values (${loja}, ${sku}, ${por}, ${feito ? sql`now()` : null})
+        on conflict (loja, sku) do update set mkt_por = excluded.mkt_por, mkt_em = excluded.mkt_em returning *`;
+  await auditar(eu.login, `vendas_abertas.zerar.${sis}`, `${loja}:${sku}`, null, { feito });
+  return { ok: true, zerar: r };
 }
 async function conferirVA(eu: Usuario, b: any) {
   const loja = String(b.loja || '').toUpperCase(), pos = String(b.pos || '').trim().toUpperCase().slice(0, 80), sku = String(b.sku || '').trim().toUpperCase().slice(0, 80);
@@ -6387,6 +6405,10 @@ Deno.serve(async (req) => {
     if (rota === '/vendas-abertas/tratativa' && req.method === 'POST') {
       const eu = await usuarioComAlguma(req, [['vendas_trat', 'editar'], ['vendas_abertas', 'editar']], 'Sem permissão para mexer nas tratativas');
       return json(await tratativaVA(eu, await req.json().catch(() => ({}))));
+    }
+    if (rota === '/vendas-abertas/zerar' && req.method === 'POST') {
+      const eu = await usuarioComAlguma(req, [['vendas_trat', 'editar'], ['vendas_abertas', 'editar']], 'Sem permissão para marcar o estoque zerado');
+      return json(await zerarVA(eu, await req.json().catch(() => ({}))));
     }
     if (rota === '/vendas-abertas/conferir' && req.method === 'POST') {
       const eu = await usuarioDaRequisicao(req, 'vendas_abertas', 'editar');
