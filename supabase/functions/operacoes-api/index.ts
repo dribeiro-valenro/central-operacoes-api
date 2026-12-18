@@ -46,6 +46,8 @@
 //        · GET /estoque/inventarios?de&ate (ver) · POST /estoque/inventario/itens {ids} (ver) · /estoque/inventario/editar {ids, data?, pessoa?} · /estoque/inventario/excluir {ids} (editar)
 //   GET  /vendafunc · /vendafunc/estoque?loja&q · /vendafunc/financeiro?de&ate · /vendafunc/resumo?de=AAAA-MM&ate=AAAA-MM   Venda Funcionários (quadro, estoque para escolher o par, parcelas)
 //   POST /vendafunc/salvar · /vendafunc/status {id, status: separado|entregue|cancelado|voltar} · /vendafunc/baixa {parcela_id, pago_em, valor | estornar}
+//   GET  /vendas-abertas?loja=todas|DIGOS   vendas Coleta/Flex do marketplace ainda a enviar × saldo físico do Seenc (vendas_abertas: ver)
+//   POST /vendas-abertas/upload {canal, loja, gerado_em, arquivo, itens[≤5000], resumo}   relatório de vendas do ML, só colunas sem dado do comprador (editar)
 //   GET  /ressuprimento?loja=DIGOS&dias=28   curva A/B × estoque da área de ressuprimento: o que repor e o que devolver (tela ressuprimento: ver)
 //   POST /ressuprimento/arquivo {cnpj_id, sync_id?, linhas[≤5000], fim}   estoque pelo arquivo do Seenc (plano B) · /ressuprimento/config (editar)
 //   POST /ressuprimento/vendas {cnpj_id, mes:'AAAA-MM', inicio, fim, linhas[≤5000]}   relatório "Vendas por variação" do Seenc → base da curva (editar)
@@ -130,6 +132,7 @@ const TELAS: Record<string, { nome: string; grupo: string; niveis: string[] }> =
   ponto:         { nome: 'Apontamentos de ponto', grupo: 'Gestão do time', niveis: ['ver', 'editar', 'gerir'] },
   alocacao:      { nome: 'Alocação do time', grupo: 'Gestão do time', niveis: ['ver', 'editar'] },
   mkt:           { nome: 'Marketing (Solicitações)', grupo: 'Marketing', niveis: ['ver', 'editar', 'gerir'] },
+  vendas_abertas: { nome: 'Vendas a enviar (marketplaces)', grupo: 'Logística · Ferramentas', niveis: ['ver', 'editar'] },   // editar: sobe o relatório de vendas
   pesq_ean:      { nome: 'Pesquisa EAN', grupo: 'Logística · Ferramentas', niveis: ['ver', 'editar'] },   // ver: bipar e consultar · editar: subir o cadastro de produtos
   transf:        { nome: 'Gestão - Transferências', grupo: 'Logística · Ferramentas', niveis: ['ver', 'editar', 'gerir'] },   // editar: lança e avança etapas · gerir: cancela e volta etapa
   vendafunc:     { nome: 'Venda Funcionários (quadro)', grupo: 'Comercial', niveis: ['ver', 'editar', 'gerir'] },        // ver: quadro sem valores · editar: Separado/Entregue · gerir: lança com valores
@@ -138,13 +141,13 @@ const TELAS: Record<string, { nome: string; grupo: string; niveis: string[] }> =
 };
 // O que cada perfil recebe por padrão
 const MODELOS: Record<string, Record<string, string>> = {
-  admin:       { insumos: 'gerir', estoque: 'editar', vendafunc: 'gerir', vendafunc_fin: 'editar', separacao: 'editar', ressuprimento: 'editar', produtividade: 'editar', full: 'gerir', full_plan: 'gerir', full_comercial: 'editar',  cross: 'gerir',  abandono: 'gerir',  layout: 'editar',  seenc: 'editar',  mkt: 'gerir', transf: 'gerir', pesq_ean: 'editar',  motoristas: 'editar', ponto: 'gerir', alocacao: 'editar',  pessoas: 'editar' },
-  lider:       { insumos: 'gerir', estoque: 'editar', vendafunc: 'editar', vendafunc_fin: 'nenhum', separacao: 'ver', ressuprimento: 'editar', produtividade: 'editar', full: 'gerir', full_plan: 'gerir', full_comercial: 'ver',  cross: 'gerir',  abandono: 'gerir',  layout: 'ver',  seenc: 'ver',  mkt: 'gerir', transf: 'gerir', pesq_ean: 'editar',  motoristas: 'editar', ponto: 'editar', alocacao: 'editar', pessoas: 'nenhum' },
+  admin:       { vendas_abertas: 'editar', insumos: 'gerir', estoque: 'editar', vendafunc: 'gerir', vendafunc_fin: 'editar', separacao: 'editar', ressuprimento: 'editar', produtividade: 'editar', full: 'gerir', full_plan: 'gerir', full_comercial: 'editar',  cross: 'gerir',  abandono: 'gerir',  layout: 'editar',  seenc: 'editar',  mkt: 'gerir', transf: 'gerir', pesq_ean: 'editar',  motoristas: 'editar', ponto: 'gerir', alocacao: 'editar',  pessoas: 'editar' },
+  lider:       { vendas_abertas: 'editar', insumos: 'gerir', estoque: 'editar', vendafunc: 'editar', vendafunc_fin: 'nenhum', separacao: 'ver', ressuprimento: 'editar', produtividade: 'editar', full: 'gerir', full_plan: 'gerir', full_comercial: 'ver',  cross: 'gerir',  abandono: 'gerir',  layout: 'ver',  seenc: 'ver',  mkt: 'gerir', transf: 'gerir', pesq_ean: 'editar',  motoristas: 'editar', ponto: 'editar', alocacao: 'editar', pessoas: 'nenhum' },
   // Analista: opera as ferramentas e vê os indicadores; não gerencia gente nem exclui registros
-  analista:    { insumos: 'editar', estoque: 'ver', vendafunc: 'ver', vendafunc_fin: 'nenhum', separacao: 'ver', ressuprimento: 'ver', produtividade: 'ver',    full: 'editar', full_plan: 'editar', full_comercial: 'nenhum', cross: 'editar', abandono: 'editar',  layout: 'nenhum',  seenc: 'nenhum',  mkt: 'ver', transf: 'editar', pesq_ean: 'editar', motoristas: 'editar', ponto: 'nenhum', alocacao: 'nenhum', pessoas: 'nenhum' },
-  operacional: { insumos: 'editar', estoque: 'editar', vendafunc: 'editar', vendafunc_fin: 'nenhum', separacao: 'nenhum', ressuprimento: 'ver', produtividade: 'nenhum', full: 'editar', full_plan: 'nenhum', full_comercial: 'nenhum', cross: 'editar', abandono: 'editar',  layout: 'nenhum',  seenc: 'nenhum',  mkt: 'gerir', transf: 'editar', pesq_ean: 'ver', motoristas: 'editar', ponto: 'nenhum', alocacao: 'nenhum', pessoas: 'nenhum' },
+  analista:    { vendas_abertas: 'editar', insumos: 'editar', estoque: 'ver', vendafunc: 'ver', vendafunc_fin: 'nenhum', separacao: 'ver', ressuprimento: 'ver', produtividade: 'ver',    full: 'editar', full_plan: 'editar', full_comercial: 'nenhum', cross: 'editar', abandono: 'editar',  layout: 'nenhum',  seenc: 'nenhum',  mkt: 'ver', transf: 'editar', pesq_ean: 'editar', motoristas: 'editar', ponto: 'nenhum', alocacao: 'nenhum', pessoas: 'nenhum' },
+  operacional: { vendas_abertas: 'ver', insumos: 'editar', estoque: 'editar', vendafunc: 'editar', vendafunc_fin: 'nenhum', separacao: 'nenhum', ressuprimento: 'ver', produtividade: 'nenhum', full: 'editar', full_plan: 'nenhum', full_comercial: 'nenhum', cross: 'editar', abandono: 'editar',  layout: 'nenhum',  seenc: 'nenhum',  mkt: 'gerir', transf: 'editar', pesq_ean: 'ver', motoristas: 'editar', ponto: 'nenhum', alocacao: 'nenhum', pessoas: 'nenhum' },
   // RH: só o ponto (o resto, se precisar, entra como exceção na pessoa)
-  rh:          { insumos: 'nenhum', estoque: 'nenhum', vendafunc: 'nenhum', vendafunc_fin: 'nenhum', separacao: 'nenhum', ressuprimento: 'nenhum', produtividade: 'nenhum', full: 'nenhum', full_plan: 'nenhum', full_comercial: 'nenhum', cross: 'nenhum', abandono: 'nenhum',  layout: 'nenhum',  seenc: 'nenhum',  mkt: 'nenhum', transf: 'nenhum', pesq_ean: 'nenhum', motoristas: 'nenhum', ponto: 'gerir', alocacao: 'nenhum',  pessoas: 'nenhum' },
+  rh:          { vendas_abertas: 'nenhum', insumos: 'nenhum', estoque: 'nenhum', vendafunc: 'nenhum', vendafunc_fin: 'nenhum', separacao: 'nenhum', ressuprimento: 'nenhum', produtividade: 'nenhum', full: 'nenhum', full_plan: 'nenhum', full_comercial: 'nenhum', cross: 'nenhum', abandono: 'nenhum',  layout: 'nenhum',  seenc: 'nenhum',  mkt: 'nenhum', transf: 'nenhum', pesq_ean: 'nenhum', motoristas: 'nenhum', ponto: 'gerir', alocacao: 'nenhum',  pessoas: 'nenhum' },
 };
 // ver < editar (atualizar etapas e coletas) < gerir (criar/excluir envio, mudar plano, loja, pedido, data)
 // "resumo" (só One-on-One): vê o andamento do time e o compilado anônimo, sem abrir a ficha de ninguém
@@ -2425,6 +2428,78 @@ async function religarFormasIS() {
 // 17/12/2026: a busca de pedidos na API Weesu (Inteligência de Separação) e a tela saíram: a Weesu mudou a API e ela não é mais usada.
 // Os pedidos que já estavam em is_itens / is_itens_full continuam só como histórico (leitura).
 
+// ================= Vendas a enviar (marketplaces) — 18/12/2026 =================
+// Relatório de vendas do Mercado Livre subido à mão (um por loja). O navegador lê o arquivo e manda só pedido, pacote, SKU, qtd,
+// forma (coleta/flex), situação e data da coleta: nada do comprador. Full fica de fora. Cada upload substitui a foto da loja/canal.
+// Serve para (1) achar venda sem saldo físico antes da coleta e (2) carteira do ressuprimento da Digos (o que já foi vendido e não separado).
+const CANAIS_VA = ['meli'], LOJAS_VA = ['DIGOS', 'CACAL', 'DROSA'];
+const JANELA_CARTEIRA_VA = 3;   // ressuprimento: entra na carteira o que tem coleta até hoje + 3 dias (ou sem data)
+async function subirVendasAbertasVA(eu: Usuario, b: any) {
+  const canal = String(b.canal || 'meli'); if (!CANAIS_VA.includes(canal)) throw new Erro(400, 'Canal inválido');
+  const loja = String(b.loja || '').toUpperCase(); if (!LOJAS_VA.includes(loja)) throw new Erro(400, 'Loja inválida');
+  const it = Array.isArray(b.itens) ? b.itens : []; if (it.length > 5000) throw new Erro(400, 'No máximo 5.000 itens por relatório');
+  const g = b.gerado_em ? new Date(String(b.gerado_em)) : null, gerado = g && !isNaN(+g) ? g.toISOString() : null;
+  const txt = (v: unknown, n: number) => { const x = String(v ?? '').trim(); return x ? x.slice(0, n) : null; };
+  const data = (v: unknown) => { const d = v ? new Date(String(v)) : null; return d && !isNaN(+d) ? d.toISOString() : null; };
+  const rows = it.map((i: any) => ({ pedido: txt(i.pedido, 30), pacote: txt(i.pacote, 30), venda_em: data(i.venda_em), sku: (txt(i.sku, 80) || '').toUpperCase(),
+      qtd: Number(i.qtd) || 0, forma: String(i.forma), situacao: txt(i.situacao, 160), coleta_dia: /^\d{4}-\d{2}-\d{2}$/.test(String(i.coleta_dia || '')) ? String(i.coleta_dia) : null }))
+    .filter((r: any) => r.pedido && r.sku && r.qtd > 0 && r.qtd < 1000 && ['coleta', 'flex'].includes(r.forma));
+  const resumo = b.resumo && typeof b.resumo === 'object' ? JSON.parse(JSON.stringify(b.resumo).slice(0, 20000)) : null;
+  const r = await sql.begin(async (tx: any) => {
+    // não deixa um relatório mais velho por cima de um mais novo
+    const [ult] = await tx`select gerado_em from operacoes.va_cargas where canal = ${canal} and loja = ${loja} order by id desc limit 1`;
+    if (gerado && ult?.gerado_em && +new Date(ult.gerado_em) > +new Date(gerado))
+      throw new Erro(409, `Já existe um relatório mais novo desta loja (gerado em ${new Date(+new Date(ult.gerado_em) - 3 * 3600e3).toISOString().slice(0, 16).replace('T', ' ')}). Baixe um novo no Mercado Livre.`);
+    const uni = rows.reduce((t: number, x: any) => t + x.qtd, 0);
+    const [c] = await tx`insert into operacoes.va_cargas (canal, loja, gerado_em, enviado_por, arquivo, itens, unidades, resumo)
+      values (${canal}, ${loja}, ${gerado}, ${eu.login}, ${txt(b.arquivo, 200)}, ${rows.length}, ${uni}, ${resumo ? tx.json(resumo) : null}) returning id`;
+    if (rows.length) await tx`insert into operacoes.va_itens (carga_id, pedido, pacote, venda_em, sku, qtd, forma, situacao, coleta_dia)
+      select ${c.id}, x.pedido, x.pacote, x.venda_em, x.sku, x.qtd, x.forma, x.situacao, x.coleta_dia
+      from jsonb_to_recordset(${tx.json(rows)}::jsonb) as x(pedido text, pacote text, venda_em timestamptz, sku text, qtd numeric, forma text, situacao text, coleta_dia date)`;
+    await tx`delete from operacoes.va_cargas where canal = ${canal} and loja = ${loja} and id <> ${c.id}`;
+    return { carga_id: Number(c.id), itens: rows.length, unidades: uni, descartados: it.length - rows.length };
+  });
+  await auditar(eu.login, 'vendas_abertas.upload', `${canal}:${loja}`, null, { ...r, gerado_em: gerado, arquivo: txt(b.arquivo, 200) });
+  return r;
+}
+// itens da última foto de cada loja, marcando o que o Seenc já separou (pedido do marketplace + SKU, sem abandono, últimos 60 dias)
+async function itensAbertosVA(lojas: string[]) {
+  return await sql`with it as (select c.loja, c.canal, i.pedido, i.pacote, i.venda_em, i.sku, i.qtd::float as qtd, i.forma, i.situacao, i.coleta_dia::text as coleta_dia
+        from operacoes.va_itens i join operacoes.va_cargas c on c.id = i.carga_id where c.loja = any(${lojas}::text[])),
+      sep as (select s.cnpj_id, s.pedido_mkt, upper(s.sku) as sku, max(coalesce(s.fim_em, s.feito_em)) as em from operacoes.seenc_acoes s
+        where s.tipo = 'separacao' and s.cnpj_id = any(${lojas}::text[]) and s.dia >= current_date - 60 and nullif(s.motivo_abandono, '') is null
+          and s.pedido_mkt in (select pedido from it union select pacote from it where pacote is not null) group by 1, 2, 3)
+    select it.*, coalesce(s1.em, s2.em) as separado_em from it
+      left join sep s1 on s1.cnpj_id = it.loja and s1.pedido_mkt = it.pedido and s1.sku = it.sku
+      left join sep s2 on s2.cnpj_id = it.loja and s2.pedido_mkt = it.pacote and s2.sku = it.sku` as any[];
+}
+async function listarVendasAbertasVA(lojaQ: string | null) {
+  const lojas = lojaQ && LOJAS_VA.includes(lojaQ.toUpperCase()) ? [lojaQ.toUpperCase()] : LOJAS_VA;
+  const cargas = await sql`select id, canal, loja, gerado_em, enviado_em, enviado_por, arquivo, itens, unidades::float as unidades, resumo
+    from operacoes.va_cargas where loja = any(${lojas}::text[]) order by loja, canal`;
+  const itens = await itensAbertosVA(lojas);
+  // saldo físico do Seenc (estoque atual de cada loja) dos SKUs vendidos: todas as lojas (para sugerir transferência) e, na Digos, quanto está na área
+  const skus = [...new Set(itens.map((i) => i.sku))];
+  const est = skus.length ? await sql`select e.cnpj_id as loja, e.sku, e.path_endereco as pos, sum(e.estq_fisico)::float as q from operacoes.rs_estoque e
+      where e.sku = any(${skus}::text[]) and e.sync_id in (select max(id) from operacoes.rs_sync where status = 'ok' group by cnpj_id) group by 1, 2, 3` as any[] : [];
+  const sync = await sql`select distinct on (cnpj_id) cnpj_id as loja, coalesce(fim, inicio) as em from operacoes.rs_sync where status = 'ok' order by cnpj_id, id desc`;
+  const cfgs = await sql`select cnpj_id, areas from operacoes.rs_config`;
+  const areas = new Map((cfgs as any[]).map((c) => [c.cnpj_id, (c.areas || []) as string[]]));
+  const estoque: Record<string, Record<string, { fisico: number; area: number }>> = {};
+  for (const e of est) { const z = ((estoque[e.sku] ||= {})[e.loja] ||= { fisico: 0, area: 0 }); z.fisico += e.q; if (naAreaRS(e.pos, areas.get(e.loja) || [])) z.area += e.q; }
+  return { lojas, cargas, itens, estoque, estoque_em: Object.fromEntries((sync as any[]).map((s) => [s.loja, s.em])), janela_carteira: JANELA_CARTEIRA_VA, hoje: hojeBRT() };
+}
+// carteira do ressuprimento (só Digos): vendido no marketplace, ainda não separado no Seenc, com coleta até hoje + JANELA (ou sem data)
+async function carteiraVA(loja: string, hoje: string) {
+  const ate = addDias(hoje, JANELA_CARTEIRA_VA);
+  const [c] = await sql`select max(gerado_em) as gerado_em, count(*)::int as cargas from operacoes.va_cargas where loja = ${loja}`;
+  const I = (await itensAbertosVA([loja])).filter((i) => !i.separado_em && (!i.coleta_dia || i.coleta_dia <= ate));
+  const m = new Map<string, { sku: string; pares: number; produto: null; cor: null; tamanho: null }>();
+  for (const i of I) { const x = m.get(i.sku) || { sku: i.sku, pares: 0, produto: null, cor: null, tamanho: null }; x.pares += i.qtd; m.set(i.sku, x); }
+  return { linhas: [...m.values()], info: { fonte: 'mkt', pedidos: new Set(I.map((i) => i.pacote || i.pedido)).size, pares: I.reduce((t, i) => t + i.qtd, 0),
+    ate, janela: JANELA_CARTEIRA_VA, gerado_em: c?.gerado_em || null, cargas: c?.cargas || 0 } };
+}
+
 // ================= Ressuprimento - Cross: curva A/B na área de ressuprimento de cada loja =================
 // Estoque por endereço (Weesu stock/address, uma credencial por loja) + demanda dos pedidos (is_itens) →
 // o que levar para a área (Digos: Bloco 4) e o que devolver aos outros blocos. Estoque de uma loja nunca atende outra.
@@ -2718,9 +2793,10 @@ async function calcularRS(loja: string, diasQ: number | null, baseQ: string | nu
       else { const n = { sku, pares: v.pares, pedidos: v.pedidos, produto: v.produto, cor: null, tamanho: null }; (dem as any[]).push(n); porSkuDem.set(sku, n); } }
     fullInfo = { pares: F.pares, pedidos: F.pedidos, dias: F.dias, desde: F.desde, de: ini, ate: fimD };
   }
-  // carteira: pedidos dos últimos 7 dias ainda não enviados nem cancelados
-  const cart = await sql`select sku, sum(quantidade)::float as pares, max(produto) as produto, max(cor) as cor, max(tamanho) as tamanho from operacoes.is_itens
-    where cnpj_id = ${loja} and sku is not null and coalesce(cod_status, 0) not in (13, 15, 17) and data_venda >= ${addDias(hoje, -7)}::date group by sku`;
+  // carteira (18/12): vendas Coleta/Flex do marketplace ainda não separadas no Seenc (tela Vendas a enviar). Só na Digos (decisão do Douglas);
+  // nas outras lojas o alvo é só a cobertura. A conta usa o MAIOR entre cobertura e carteira: a venda não conta duas vezes.
+  const CV = loja === 'DIGOS' ? await carteiraVA(loja, hoje) : null;
+  const cart = CV ? CV.linhas : [];
   const [sync] = await sql`select id, origem, inicio, fim, linhas, arquivo, por from operacoes.rs_sync where cnpj_id = ${loja} and status = 'ok' order by id desc limit 1`;
   const [pend] = await sql`select id, status, origem, inicio, atualizado_em, proximo_offset, total, http_429, erro from operacoes.rs_sync
     where cnpj_id = ${loja} and status in ('rodando', 'parcial', 'erro') and id > coalesce((select max(id) from operacoes.rs_sync where cnpj_id = ${loja} and status = 'ok'), 0) order by id desc limit 1`;
@@ -2735,9 +2811,7 @@ async function calcularRS(loja: string, diasQ: number | null, baseQ: string | nu
   baseInfo.pares = dem.reduce((t: number, d: any) => t + Number(d.pares), 0); baseInfo.skus = dem.length;
   const skusEst = new Set((est as any[]).map((e) => e.sku));
   const estoqueInfo = sync ? { linhas: (est as any[]).length, pares: (est as any[]).reduce((t, e) => t + e.q, 0), skus: skusEst.size, posicoes: new Set((est as any[]).map((e) => e.path_endereco)).size } : null;
-  const [cp] = await sql`select count(distinct pedido)::int as pedidos, coalesce(sum(quantidade), 0)::float as pares from operacoes.is_itens
-    where cnpj_id = ${loja} and sku is not null and coalesce(cod_status, 0) not in (13, 15, 17) and data_venda >= ${addDias(hoje, -7)}::date`;
-  const carteiraInfo = { pedidos: cp?.pedidos || 0, pares: cp?.pares || 0, de: addDias(hoje, -7), ate: hoje };
+  const carteiraInfo = CV ? CV.info : { fonte: 'nenhuma', pedidos: 0, pares: 0 };
   // última busca de pedidos na API (a mesma da Inteligência de Separação): mostra na tela de quando são as vendas e a carteira
   const [ultApi] = await sql`select max(coalesce(fim, inicio)) as em from operacoes.is_coletas where cnpj_id = ${loja} and status in ('ok', 'parcial')`;
   // histórico de vendas carregado, mês a mês (para conferir o que existe de cada fonte)
@@ -6172,6 +6246,14 @@ Deno.serve(async (req) => {
     if (rota === '/vendafunc/baixa' && req.method === 'POST') {
       const eu = await usuarioDaRequisicao(req, 'vendafunc_fin', 'editar');
       return json(await baixaVF(eu, await req.json().catch(() => ({}))));
+    }
+    if (rota === '/vendas-abertas' && req.method === 'GET') {
+      await usuarioDaRequisicao(req, 'vendas_abertas', 'ver');
+      return json(await listarVendasAbertasVA(url.searchParams.get('loja')));
+    }
+    if (rota === '/vendas-abertas/upload' && req.method === 'POST') {
+      const eu = await usuarioDaRequisicao(req, 'vendas_abertas', 'editar');
+      return json(await subirVendasAbertasVA(eu, await req.json().catch(() => ({}))));
     }
     if (rota === '/ressuprimento' && req.method === 'GET') {
       await usuarioDaRequisicao(req, 'ressuprimento', 'ver');
