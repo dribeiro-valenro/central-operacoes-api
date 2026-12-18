@@ -47,6 +47,7 @@
 //   GET  /vendafunc · /vendafunc/estoque?loja&q · /vendafunc/financeiro?de&ate · /vendafunc/resumo?de=AAAA-MM&ate=AAAA-MM   Venda Funcionários (quadro, estoque para escolher o par, parcelas)
 //   POST /vendafunc/salvar · /vendafunc/status {id, status: separado|entregue|cancelado|voltar} · /vendafunc/baixa {parcela_id, pago_em, valor | estornar}
 //   GET  /vendas-abertas?loja=todas|DIGOS   vendas Coleta/Flex do marketplace ainda a enviar × saldo físico do Seenc (vendas_abertas: ver)
+//   POST /vendas-abertas/conferir {loja, pos, sku, existe: true|false|null} (editar) — confirma no físico o endereço sugerido para troca
 //   POST /vendas-abertas/justificativa {loja, sku, texto} (editar) · a lista traz também sugestões de troca (mesmo modelo, nº igual/+1) para o que não tem estoque
 //   POST /vendas-abertas/upload {canal, loja, gerado_em, arquivo, itens[≤5000], resumo}   relatório de vendas do ML, só colunas sem dado do comprador (editar)
 //   GET  /ressuprimento?loja=DIGOS&dias=28   curva A/B × estoque da área de ressuprimento: o que repor e o que devolver (tela ressuprimento: ver)
@@ -2533,12 +2534,30 @@ async function sugestoesVA(skus: string[]) {
       .map((c) => { const mesma = semAcentoIS(c.cor) === cor, f = familiaCorVA(c.cor);
         const prox = mesma ? 'mesma' : fam && f === fam ? 'familia' : fam && f && VIZINHAS_VA[fam]?.includes(f) ? 'vizinha' : 'diferente';
         const ord = (mesma ? 0 : prox === 'familia' ? 1 : prox === 'vizinha' ? 3 : 5) + (c.n === n || mesma ? 0 : 1);
-        const enderecos = [...c.enderecos].sort((a: any, b: any) => (b.bl4 ? 1 : 0) - (a.bl4 ? 1 : 0) || b.q - a.q).slice(0, 4);
+        const enderecos = [...c.enderecos].sort((a: any, b: any) => (b.bl4 ? 1 : 0) - (a.bl4 ? 1 : 0) || b.q - a.q).slice(0, 4);   // a ordem final (conferido) é feita depois
         return { sku: c.sku, cor: c.cor, tamanho: c.tamanho, acima: c.n > n, prox, estoque: c.estoque, enderecos, total: Object.values(c.estoque as Record<string, number>).reduce((t, q) => t + q, 0), ord }; })
-      .sort((a, b) => a.ord - b.ord || b.total - a.total).slice(0, 8).map(({ ord, ...x }) => x);
+      .sort((a, b) => a.ord - b.ord || b.total - a.total).slice(0, 16).map(({ ord, ...x }) => x);   // a tela filtra (nº acima liga/desliga) e mostra até 8
     R[m.sku] = { pai: m.sku_pai, cor: m.cor, tamanho: m.tamanho, opcoes: ops };
   }
+  // conferência física de cada endereço sugerido (quem foi ver e se o par estava lá); "não achou" vai para o fim da lista
+  const sk = [...new Set(Object.values(R).flatMap((r: any) => r.opcoes.map((o: any) => o.sku)))];
+  const CF = sk.length ? await sql`select loja, pos, sku, existe, por, em from operacoes.va_conferencias where sku = any(${sk}::text[]) and em > now() - interval '30 days'` as any[] : [];
+  const cf = new Map(CF.map((c) => [`${c.loja}|${c.pos}|${c.sku}`, { existe: c.existe, por: c.por, em: c.em }]));
+  for (const r of Object.values(R) as any[]) for (const o of r.opcoes) {
+    for (const e of o.enderecos) e.conf = cf.get(`${e.loja}|${e.pos}|${o.sku}`) || null;
+    o.enderecos.sort((a: any, b: any) => (a.conf?.existe === false ? 1 : 0) - (b.conf?.existe === false ? 1 : 0) || (b.conf?.existe ? 1 : 0) - (a.conf?.existe ? 1 : 0) || (b.bl4 ? 1 : 0) - (a.bl4 ? 1 : 0) || b.q - a.q);
+  }
   return R;
+}
+async function conferirVA(eu: Usuario, b: any) {
+  const loja = String(b.loja || '').toUpperCase(), pos = String(b.pos || '').trim().toUpperCase().slice(0, 80), sku = String(b.sku || '').trim().toUpperCase().slice(0, 80);
+  if (!LOJAS_VA.includes(loja) || !pos || !sku) throw new Erro(400, 'Loja, endereço ou SKU inválido');
+  if (b.existe === null || b.existe === undefined) { await sql`delete from operacoes.va_conferencias where loja = ${loja} and pos = ${pos} and sku = ${sku}`; return { ok: true, conf: null }; }
+  const existe = !!b.existe;
+  const [r] = await sql`insert into operacoes.va_conferencias (loja, pos, sku, existe, por) values (${loja}, ${pos}, ${sku}, ${existe}, ${eu.login})
+    on conflict (loja, pos, sku) do update set existe = excluded.existe, por = excluded.por, em = now() returning existe, por, em`;
+  await auditar(eu.login, 'vendas_abertas.conferir', `${loja}:${pos}:${sku}`, null, { existe });
+  return { ok: true, conf: r };
 }
 async function justificarVA(eu: Usuario, b: any) {
   const loja = String(b.loja || '').toUpperCase(), sku = String(b.sku || '').trim().toUpperCase().slice(0, 80), texto = String(b.texto ?? '').trim().slice(0, 500);
@@ -6315,6 +6334,10 @@ Deno.serve(async (req) => {
     if (rota === '/vendas-abertas' && req.method === 'GET') {
       await usuarioDaRequisicao(req, 'vendas_abertas', 'ver');
       return json(await listarVendasAbertasVA(url.searchParams.get('loja')));
+    }
+    if (rota === '/vendas-abertas/conferir' && req.method === 'POST') {
+      const eu = await usuarioDaRequisicao(req, 'vendas_abertas', 'editar');
+      return json(await conferirVA(eu, await req.json().catch(() => ({}))));
     }
     if (rota === '/vendas-abertas/justificativa' && req.method === 'POST') {
       const eu = await usuarioDaRequisicao(req, 'vendas_abertas', 'editar');
