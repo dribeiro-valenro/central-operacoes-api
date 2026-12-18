@@ -2516,13 +2516,15 @@ async function sugestoesVA(skus: string[]) {
   if (!skus.length) return {};
   const meta = await sql`select distinct on (sku) sku, sku_pai, cor, tamanho from operacoes.cad_produtos where sku = any(${skus}::text[]) and sku_pai is not null order by sku, ativo desc nulls last`;
   const pais = [...new Set((meta as any[]).map((m) => m.sku_pai))]; if (!pais.length) return {};
-  const cand = await sql`select c.sku, c.sku_pai, c.cor, c.tamanho, e.loja, e.q from (select distinct on (sku) sku, sku_pai, cor, tamanho from operacoes.cad_produtos
+  // por endereço: a sugestão já diz onde buscar (Bloco 4 = área de separação da Digos primeiro, depois o endereço com mais saldo)
+  const cand = await sql`select c.sku, c.sku_pai, c.cor, c.tamanho, e.loja, e.pos, e.q from (select distinct on (sku) sku, sku_pai, cor, tamanho from operacoes.cad_produtos
         where sku_pai = any(${pais}::text[]) order by sku, ativo desc nulls last) c
-      join (select cnpj_id as loja, sku, sum(estq_fisico)::float as q from operacoes.rs_estoque
-        where sync_id in (select max(id) from operacoes.rs_sync where status = 'ok' group by cnpj_id) group by 1, 2 having sum(estq_fisico) > 0) e on e.sku = c.sku` as any[];
+      join (select cnpj_id as loja, sku, path_endereco as pos, sum(estq_fisico)::float as q from operacoes.rs_estoque
+        where sync_id in (select max(id) from operacoes.rs_sync where status = 'ok' group by cnpj_id) group by 1, 2, 3 having sum(estq_fisico) > 0) e on e.sku = c.sku` as any[];
   const porPai = new Map<string, Map<string, any>>();
   for (const c of cand) { const m = porPai.get(c.sku_pai) || porPai.set(c.sku_pai, new Map()).get(c.sku_pai)!;
-    const x = m.get(c.sku) || m.set(c.sku, { sku: c.sku, cor: c.cor, tamanho: c.tamanho, n: numTamVA(c.tamanho), estoque: {} as Record<string, number> }).get(c.sku); x.estoque[c.loja] = c.q; }
+    const x = m.get(c.sku) || m.set(c.sku, { sku: c.sku, cor: c.cor, tamanho: c.tamanho, n: numTamVA(c.tamanho), estoque: {} as Record<string, number>, enderecos: [] as any[] }).get(c.sku);
+    x.estoque[c.loja] = (x.estoque[c.loja] || 0) + c.q; x.enderecos.push({ loja: c.loja, pos: c.pos, q: c.q, bl4: /(^|-)BL4(-|$)/.test(c.pos) }); }
   const R: Record<string, any> = {};
   for (const m of meta as any[]) {
     const n = numTamVA(m.tamanho) ?? numTamVA(String(m.sku).split('-').pop()), fam = familiaCorVA(m.cor), cor = semAcentoIS(m.cor);
@@ -2531,7 +2533,8 @@ async function sugestoesVA(skus: string[]) {
       .map((c) => { const mesma = semAcentoIS(c.cor) === cor, f = familiaCorVA(c.cor);
         const prox = mesma ? 'mesma' : fam && f === fam ? 'familia' : fam && f && VIZINHAS_VA[fam]?.includes(f) ? 'vizinha' : 'diferente';
         const ord = (mesma ? 0 : prox === 'familia' ? 1 : prox === 'vizinha' ? 3 : 5) + (c.n === n || mesma ? 0 : 1);
-        return { sku: c.sku, cor: c.cor, tamanho: c.tamanho, acima: c.n > n, prox, estoque: c.estoque, total: Object.values(c.estoque as Record<string, number>).reduce((t, q) => t + q, 0), ord }; })
+        const enderecos = [...c.enderecos].sort((a: any, b: any) => (b.bl4 ? 1 : 0) - (a.bl4 ? 1 : 0) || b.q - a.q).slice(0, 4);
+        return { sku: c.sku, cor: c.cor, tamanho: c.tamanho, acima: c.n > n, prox, estoque: c.estoque, enderecos, total: Object.values(c.estoque as Record<string, number>).reduce((t, q) => t + q, 0), ord }; })
       .sort((a, b) => a.ord - b.ord || b.total - a.total).slice(0, 8).map(({ ord, ...x }) => x);
     R[m.sku] = { pai: m.sku_pai, cor: m.cor, tamanho: m.tamanho, opcoes: ops };
   }
