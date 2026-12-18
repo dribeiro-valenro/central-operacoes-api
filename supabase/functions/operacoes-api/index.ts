@@ -47,6 +47,7 @@
 //   GET  /vendafunc · /vendafunc/estoque?loja&q · /vendafunc/financeiro?de&ate · /vendafunc/resumo?de=AAAA-MM&ate=AAAA-MM   Venda Funcionários (quadro, estoque para escolher o par, parcelas)
 //   POST /vendafunc/salvar · /vendafunc/status {id, status: separado|entregue|cancelado|voltar} · /vendafunc/baixa {parcela_id, pago_em, valor | estornar}
 //   GET  /vendas-abertas?loja=todas|DIGOS   vendas Coleta/Flex do marketplace ainda a enviar × saldo físico do Seenc (vendas_abertas: ver)
+//   POST /vendas-abertas/justificativa {loja, sku, texto} (editar) · a lista traz também sugestões de troca (mesmo modelo, nº igual/+1) para o que não tem estoque
 //   POST /vendas-abertas/upload {canal, loja, gerado_em, arquivo, itens[≤5000], resumo}   relatório de vendas do ML, só colunas sem dado do comprador (editar)
 //   GET  /ressuprimento?loja=DIGOS&dias=28   curva A/B × estoque da área de ressuprimento: o que repor e o que devolver (tela ressuprimento: ver)
 //   POST /ressuprimento/arquivo {cnpj_id, sync_id?, linhas[≤5000], fim}   estoque pelo arquivo do Seenc (plano B) · /ressuprimento/config (editar)
@@ -2487,7 +2488,63 @@ async function listarVendasAbertasVA(lojaQ: string | null) {
   const areas = new Map((cfgs as any[]).map((c) => [c.cnpj_id, (c.areas || []) as string[]]));
   const estoque: Record<string, Record<string, { fisico: number; area: number }>> = {};
   for (const e of est) { const z = ((estoque[e.sku] ||= {})[e.loja] ||= { fisico: 0, area: 0 }); z.fisico += e.q; if (naAreaRS(e.pos, areas.get(e.loja) || [])) z.area += e.q; }
-  return { lojas, cargas, itens, estoque, estoque_em: Object.fromEntries((sync as any[]).map((s) => [s.loja, s.em])), janela_carteira: JANELA_CARTEIRA_VA, hoje: hojeBRT() };
+  // separações: a última carga do robô (ou arquivo) de cada loja
+  const sepC = await sql`select distinct on (cnpj_id) cnpj_id as loja, coalesce(concluido_em, criado_em) as em from operacoes.seenc_cargas
+    where tipo = 'separacao' and status = 'ok' and cnpj_id = any(${lojas}::text[]) order by cnpj_id, coalesce(concluido_em, criado_em) desc`;
+  const just = skus.length ? await sql`select loja, sku, texto, por, em from operacoes.va_justificativas where sku = any(${skus}::text[]) and loja = any(${lojas}::text[])` : [];
+  // sem estoque em nenhuma loja → sugestões de troca
+  const zerados = skus.filter((k) => !Object.values(estoque[k] || {}).some((v) => v.fisico > 0));
+  return { lojas, cargas, itens, estoque, estoque_em: Object.fromEntries((sync as any[]).map((s) => [s.loja, s.em])),
+    separacoes_em: Object.fromEntries((sepC as any[]).map((s) => [s.loja, s.em])), justificativas: just, sugestoes: await sugestoesVA(zerados),
+    janela_carteira: JANELA_CARTEIRA_VA, hoje: hojeBRT() };
+}
+// ---- sugestões de troca para o que não tem estoque em nenhuma loja (18/12, regra do Douglas):
+// mesmo modelo (SKU pai do cadastro); numeração igual (outra cor) ou 1 número acima (qualquer cor); com saldo físico em alguma loja.
+// Ordem: mesma cor 1 nº acima → cor da mesma família (mesmo nº, depois +1) → família vizinha → as outras cores. A família é uma aproximação pelo nome da cor.
+const FAMILIAS_COR_VA: [string, RegExp][] = [
+  ['preto', /preto|black|negro|onix|ônix/], ['cinza', /cinza|grafite|chumbo|prata|silver|gray|grey|fume/],
+  ['branco', /branco|white|off|gelo|perola|pérola|marfim/], ['bege', /bege|nude|areia|creme|natural|palha|amendoa|amêndoa|blush|camel/],
+  ['marrom', /marrom|avela|avelã|castanha|chocolate|cafe|café|castanho|caramelo|conhaque|whisky|tabaco|cacau|mel|cognac|brown|terra|havana|ferrugem/],
+  ['vermelho', /vermelho|vinho|bordo|bordô|marsala|cereja|red/], ['rosa', /rosa|pink|lilas|lilás|nude rosa|salmao|salmão/],
+  ['azul', /azul|marinho|navy|jeans|blue|indigo/], ['verde', /verde|militar|oliva|musgo|green/], ['amarelo', /amarelo|mostarda|laranja|yellow|orange/],
+  ['metal', /ouro|dourado|gold|bronze|cobre|rose gold|metal/] ];
+const VIZINHAS_VA: Record<string, string[]> = { preto: ['cinza'], cinza: ['preto', 'branco'], branco: ['bege', 'cinza'], bege: ['branco', 'marrom'], marrom: ['bege', 'vermelho'],
+  vermelho: ['marrom', 'rosa'], rosa: ['vermelho', 'bege'], azul: ['cinza'], verde: ['marrom'], amarelo: ['bege'], metal: ['bege'] };
+const familiaCorVA = (cor: unknown) => { const c = semAcentoIS(cor); for (const [f, rx] of FAMILIAS_COR_VA) if (rx.test(c) || rx.test(String(cor || '').toLowerCase())) return f; return null; };
+const numTamVA = (t: unknown) => { const m = String(t ?? '').match(/\d+(?:[.,]\d+)?/); return m ? Number(m[0].replace(',', '.')) : null; };
+async function sugestoesVA(skus: string[]) {
+  if (!skus.length) return {};
+  const meta = await sql`select distinct on (sku) sku, sku_pai, cor, tamanho from operacoes.cad_produtos where sku = any(${skus}::text[]) and sku_pai is not null order by sku, ativo desc nulls last`;
+  const pais = [...new Set((meta as any[]).map((m) => m.sku_pai))]; if (!pais.length) return {};
+  const cand = await sql`select c.sku, c.sku_pai, c.cor, c.tamanho, e.loja, e.q from (select distinct on (sku) sku, sku_pai, cor, tamanho from operacoes.cad_produtos
+        where sku_pai = any(${pais}::text[]) order by sku, ativo desc nulls last) c
+      join (select cnpj_id as loja, sku, sum(estq_fisico)::float as q from operacoes.rs_estoque
+        where sync_id in (select max(id) from operacoes.rs_sync where status = 'ok' group by cnpj_id) group by 1, 2 having sum(estq_fisico) > 0) e on e.sku = c.sku` as any[];
+  const porPai = new Map<string, Map<string, any>>();
+  for (const c of cand) { const m = porPai.get(c.sku_pai) || porPai.set(c.sku_pai, new Map()).get(c.sku_pai)!;
+    const x = m.get(c.sku) || m.set(c.sku, { sku: c.sku, cor: c.cor, tamanho: c.tamanho, n: numTamVA(c.tamanho), estoque: {} as Record<string, number> }).get(c.sku); x.estoque[c.loja] = c.q; }
+  const R: Record<string, any> = {};
+  for (const m of meta as any[]) {
+    const n = numTamVA(m.tamanho) ?? numTamVA(String(m.sku).split('-').pop()), fam = familiaCorVA(m.cor), cor = semAcentoIS(m.cor);
+    if (n == null) { R[m.sku] = { pai: m.sku_pai, cor: m.cor, tamanho: m.tamanho, opcoes: [] }; continue; }
+    const ops = [...(porPai.get(m.sku_pai)?.values() || [])].filter((c) => c.sku !== m.sku && c.n != null && (c.n === n + 1 || (c.n === n && semAcentoIS(c.cor) !== cor)))
+      .map((c) => { const mesma = semAcentoIS(c.cor) === cor, f = familiaCorVA(c.cor);
+        const prox = mesma ? 'mesma' : fam && f === fam ? 'familia' : fam && f && VIZINHAS_VA[fam]?.includes(f) ? 'vizinha' : 'diferente';
+        const ord = (mesma ? 0 : prox === 'familia' ? 1 : prox === 'vizinha' ? 3 : 5) + (c.n === n || mesma ? 0 : 1);
+        return { sku: c.sku, cor: c.cor, tamanho: c.tamanho, acima: c.n > n, prox, estoque: c.estoque, total: Object.values(c.estoque as Record<string, number>).reduce((t, q) => t + q, 0), ord }; })
+      .sort((a, b) => a.ord - b.ord || b.total - a.total).slice(0, 8).map(({ ord, ...x }) => x);
+    R[m.sku] = { pai: m.sku_pai, cor: m.cor, tamanho: m.tamanho, opcoes: ops };
+  }
+  return R;
+}
+async function justificarVA(eu: Usuario, b: any) {
+  const loja = String(b.loja || '').toUpperCase(), sku = String(b.sku || '').trim().toUpperCase().slice(0, 80), texto = String(b.texto ?? '').trim().slice(0, 500);
+  if (!LOJAS_VA.includes(loja) || !sku) throw new Erro(400, 'Loja ou SKU inválido');
+  if (!texto) { await sql`delete from operacoes.va_justificativas where loja = ${loja} and sku = ${sku}`; return { ok: true, texto: null }; }
+  const [r] = await sql`insert into operacoes.va_justificativas (loja, sku, texto, por) values (${loja}, ${sku}, ${texto}, ${eu.login})
+    on conflict (loja, sku) do update set texto = excluded.texto, por = excluded.por, em = now() returning texto, por, em`;
+  await auditar(eu.login, 'vendas_abertas.justificativa', `${loja}:${sku}`, null, { texto });
+  return { ok: true, ...r };
 }
 // carteira do ressuprimento (só Digos): vendido no marketplace, ainda não separado no Seenc, com coleta até hoje + JANELA (ou sem data)
 async function carteiraVA(loja: string, hoje: string) {
@@ -3636,10 +3693,13 @@ async function buscaEAN(qRaw: unknown) {
 // Agora quem marca a hora é o pg_cron do Supabase (pontual) e o portal: chamam esta função, que dispara o workflow pela API do GitHub
 // (workflow_dispatch começa em segundos). Segredo: GITHUB_ROBO_TOKEN = token fine-grained SÓ do repositório robo-seenc, permissão Actions: Read and write.
 const ROBO_REPO = 'dribeiro-valenro/robo-seenc';
-const DISPAROS_ROBO: Record<string, { arquivo: string; inputs: Record<string, string>; nome: string }> = {
+// depois: outro disparo feito logo em seguida (os dois workflows têm concurrency "robo-seenc": o segundo espera o primeiro terminar, sem dois logins ao mesmo tempo)
+const DISPAROS_ROBO: Record<string, { arquivo: string; inputs: Record<string, string>; nome: string; depois?: string }> = {
   ressuprimento: { arquivo: 'seenc.yml', nome: 'estoque + separações de hoje (ressuprimento)', inputs: { modo: 'completo', acoes: 'parcial', periodo: 'hoje', lojas: 'DIGOS,CACAL,DROSA' } },
   fechamento: { arquivo: 'seenc.yml', nome: 'fechamento do dia (todas as ações)', inputs: { modo: 'completo', acoes: 'todas', periodo: 'hoje', lojas: 'DIGOS,CACAL,DROSA' } },
   estoque: { arquivo: 'estoque.yml', nome: 'estoque por posição', inputs: { modo: 'estoque', lojas: 'DIGOS,CACAL,DROSA' } },
+  // 18/12: botão "Inventários + estoque" da Gestão - Estoque: inventários de hoje (viram fichas sozinhos) e, em seguida, o estoque
+  inventario: { arquivo: 'seenc.yml', nome: 'inventários de hoje + estoque', inputs: { modo: 'completo', acoes: 'Inventários', periodo: 'hoje', lojas: 'DIGOS,CACAL,DROSA' }, depois: 'estoque' },
 };
 async function dispararRobo(tipo: string, por: string) {
   const d = DISPAROS_ROBO[tipo]; if (!d) throw new Erro(400, 'Tipo de disparo inválido');
@@ -3658,6 +3718,8 @@ async function dispararRobo(tipo: string, por: string) {
   } catch (e) { erro = `sem resposta do GitHub (${(e as Error).name})`; }
   await sql`insert into operacoes.robo_disparos (tipo, por, ok, erro) values (${tipo}, ${por}, ${ok}, ${erro})`;
   if (!ok) throw new Erro(502, `Não consegui disparar o robô: ${erro}`);
+  if (d.depois) { const r2 = await dispararRobo(d.depois, por).catch((e) => ({ ok: false, erro: (e as Error).message }));
+    return { ok: true, nome: d.nome, depois: r2 }; }
   return { ok: true, nome: d.nome };
 }
 async function ultimosDisparos() {
@@ -6251,6 +6313,10 @@ Deno.serve(async (req) => {
       await usuarioDaRequisicao(req, 'vendas_abertas', 'ver');
       return json(await listarVendasAbertasVA(url.searchParams.get('loja')));
     }
+    if (rota === '/vendas-abertas/justificativa' && req.method === 'POST') {
+      const eu = await usuarioDaRequisicao(req, 'vendas_abertas', 'editar');
+      return json(await justificarVA(eu, await req.json().catch(() => ({}))));
+    }
     if (rota === '/vendas-abertas/upload' && req.method === 'POST') {
       const eu = await usuarioDaRequisicao(req, 'vendas_abertas', 'editar');
       return json(await subirVendasAbertasVA(eu, await req.json().catch(() => ({}))));
@@ -6310,8 +6376,10 @@ Deno.serve(async (req) => {
       const seg = Deno.env.get('OPERACOES_CRON_SECRET'), hdr = req.headers.get('x-cron-secret');
       const b = await req.json().catch(() => ({}));
       if (seg && hdr && hdr === seg) return json(await dispararRobo(String(b.tipo || ''), 'agendamento'));
-      const eu = await usuarioComAlguma(req, [['estoque', 'editar'], ['ressuprimento', 'editar']]);
-      if (!['ressuprimento', 'estoque'].includes(String(b.tipo))) throw new Erro(400, 'Pela tela só dá para pedir o estoque ou o ressuprimento');
+      const eu = await usuarioComAlguma(req, [['estoque', 'editar'], ['ressuprimento', 'editar'], ['vendas_abertas', 'editar']]);
+      if (!['ressuprimento', 'estoque', 'inventario'].includes(String(b.tipo))) throw new Erro(400, 'Pela tela só dá para pedir o estoque, os inventários ou o ressuprimento');
+      // quem só edita Vendas a enviar pode pedir só a rodada estoque + separações (o botão daquela tela)
+      if (String(b.tipo) !== 'ressuprimento' && !pode(eu, 'estoque', 'editar') && !pode(eu, 'ressuprimento', 'editar')) throw new Erro(403, 'Sem permissão para este disparo');
       return json(await dispararRobo(String(b.tipo), eu.login));
     }
     if (rota === '/robo/disparos' && req.method === 'GET') {
