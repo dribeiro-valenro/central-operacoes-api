@@ -49,6 +49,7 @@
 //   GET  /vendas-abertas?loja=todas|DIGOS   vendas Coleta/Flex do marketplace ainda a enviar × saldo físico do Seenc (vendas_abertas: ver)
 //   POST /vendas-abertas/tratativa {acao, canal, loja, pedido, sku, ...}   pedido sem estoque: cancelar | trocar (vendas_trat editar) · cancelado (vendas_trat editar)
 //        · separado | devolver (vendas_abertas editar) · voltar (vendas_trat editar) — quadro Comercial → Logística
+//   POST /vendas-abertas/falta {canal, loja, pedido, sku, qtd, obs} | {id, remover:true} — falta física lançada à mão (vendas_abertas editar)
 //   POST /vendas-abertas/zerar {loja, sku, sistema: omie|mkt, feito} — estoque zerado no OMIE / no marketplace (vendas_trat ou vendas_abertas editar)
 //   POST /vendas-abertas/conferir {loja, pos, sku, existe: true|false|null} (editar) — confirma no físico o endereço sugerido para troca
 //   POST /vendas-abertas/justificativa {loja, sku, texto} (editar) · a lista traz também sugestões de troca (mesmo modelo, nº igual/+1) para o que não tem estoque
@@ -2489,7 +2490,9 @@ async function listarVendasAbertasVA(lojaQ: string | null) {
     from operacoes.va_cargas where loja = any(${lojas}::text[]) order by loja, canal`;
   const itens = await itensAbertosVA(lojas);
   // saldo físico do Seenc (estoque atual de cada loja) dos SKUs vendidos: todas as lojas (para sugerir transferência) e, na Digos, quanto está na área
-  const skus = [...new Set(itens.map((i) => i.sku))];
+  // faltas físicas lançadas à mão (o Seenc diz que tem, a prateleira não): o SKU entra como sem estoque e ganha sugestões
+  const faltas = await sql`select id, canal, loja, pedido, sku, qtd::float as qtd, obs, por, em from operacoes.va_faltas where removido_em is null and loja = any(${lojas}::text[]) order by id` as any[];
+  const skus = [...new Set([...itens.map((i) => i.sku), ...faltas.map((f) => f.sku)])];
   const est = skus.length ? await sql`select e.cnpj_id as loja, e.sku, e.path_endereco as pos, sum(e.estq_fisico)::float as q from operacoes.rs_estoque e
       where e.sku = any(${skus}::text[]) and e.sync_id in (select max(id) from operacoes.rs_sync where status = 'ok' group by cnpj_id) group by 1, 2, 3` as any[] : [];
   const sync = await sql`select distinct on (cnpj_id) cnpj_id as loja, coalesce(fim, inicio) as em from operacoes.rs_sync where status = 'ok' order by cnpj_id, id desc`;
@@ -2502,9 +2505,9 @@ async function listarVendasAbertasVA(lojaQ: string | null) {
     where tipo = 'separacao' and status = 'ok' and cnpj_id = any(${lojas}::text[]) order by cnpj_id, coalesce(concluido_em, criado_em) desc`;
   const just = skus.length ? await sql`select loja, sku, texto, por, em from operacoes.va_justificativas where sku = any(${skus}::text[]) and loja = any(${lojas}::text[])` : [];
   // sem estoque em nenhuma loja → sugestões de troca
-  const zerados = skus.filter((k) => !Object.values(estoque[k] || {}).some((v) => v.fisico > 0));
+  const zerados = [...new Set([...skus.filter((k) => !Object.values(estoque[k] || {}).some((v) => v.fisico > 0)), ...faltas.map((f) => f.sku)])];
   return { lojas, cargas, itens, estoque, estoque_em: Object.fromEntries((sync as any[]).map((s) => [s.loja, s.em])),
-    separacoes_em: Object.fromEntries((sepC as any[]).map((s) => [s.loja, s.em])), justificativas: just, sugestoes: await sugestoesVA(zerados), tratativas: await tratativasVA(lojas),
+    separacoes_em: Object.fromEntries((sepC as any[]).map((s) => [s.loja, s.em])), justificativas: just, sugestoes: await sugestoesVA(zerados), tratativas: await tratativasVA(lojas), faltas,
     zerar: await sql`select loja, sku, omie_por, omie_em, mkt_por, mkt_em from operacoes.va_zerar where loja = any(${lojas}::text[])
       and (sku = any(${skus}::text[]) or sku in (select sku from operacoes.va_tratativas where status <> 'concluido' or concluido_em > now() - interval '15 days'))`,
     janela_carteira: JANELA_CARTEIRA_VA, hoje: hojeBRT() };
@@ -2613,6 +2616,22 @@ async function tratativaVA(eu: Usuario, b: any) {
     await auditar(eu.login, `vendas_abertas.tratativa.${acao}`, `${canal}:${loja}:${pedido}:${sku}`, a ? { status: a.status, sku_troca: a.sku_troca } : null, { status: r.status, resultado: r.resultado, sku_troca: r.sku_troca }, tx);
     return { ok: true, tratativa: { ...r, id: Number(r.id), qtd: r.qtd == null ? null : Number(r.qtd) } };
   });
+}
+async function faltaVA(eu: Usuario, b: any) {
+  if (b.remover) {
+    const [r] = await sql`update operacoes.va_faltas set removido_por = ${eu.login}, removido_em = now() where id = ${Number(b.id) || 0} and removido_em is null returning id, loja, sku, pedido`;
+    if (!r) throw new Erro(404, 'Falta não encontrada (já removida?)');
+    await auditar(eu.login, 'vendas_abertas.falta.remover', `${r.loja}:${r.pedido}:${r.sku}`, null, null); return { ok: true };
+  }
+  const canal = String(b.canal || 'meli'), loja = canal === 'meli' ? String(b.loja || '').toUpperCase() : 'DIGOS';
+  const pedido = String(b.pedido || '').trim().slice(0, 30), sku = String(b.sku || '').trim().toUpperCase().slice(0, 80), qtd = Number(b.qtd) || 1;
+  if (!CANAIS_VA.includes(canal) || !LOJAS_VA.includes(loja)) throw new Erro(400, 'Plataforma ou loja inválida');
+  if (!pedido || !sku || qtd <= 0 || qtd > 999) throw new Erro(400, 'Informe o n.º do pedido, o SKU e a quantidade');
+  const [r] = await sql`insert into operacoes.va_faltas (canal, loja, pedido, sku, qtd, obs, por) values (${canal}, ${loja}, ${pedido}, ${sku}, ${qtd}, ${String(b.obs || '').trim().slice(0, 300) || null}, ${eu.login})
+    on conflict (canal, loja, pedido, sku) where removido_em is null do update set qtd = excluded.qtd, obs = excluded.obs, por = excluded.por, em = now()
+    returning id, canal, loja, pedido, sku, qtd::float as qtd, obs, por, em`;
+  await auditar(eu.login, 'vendas_abertas.falta', `${loja}:${pedido}:${sku}`, null, { qtd, obs: r.obs });
+  return { ok: true, falta: r };
 }
 async function zerarVA(eu: Usuario, b: any) {
   const loja = String(b.loja || '').toUpperCase(), sku = String(b.sku || '').trim().toUpperCase().slice(0, 80), sis = String(b.sistema || '');
@@ -6415,6 +6434,10 @@ Deno.serve(async (req) => {
     if (rota === '/vendas-abertas/tratativa' && req.method === 'POST') {
       const eu = await usuarioComAlguma(req, [['vendas_trat', 'editar'], ['vendas_abertas', 'editar']], 'Sem permissão para mexer nas tratativas');
       return json(await tratativaVA(eu, await req.json().catch(() => ({}))));
+    }
+    if (rota === '/vendas-abertas/falta' && req.method === 'POST') {
+      const eu = await usuarioDaRequisicao(req, 'vendas_abertas', 'editar');
+      return json(await faltaVA(eu, await req.json().catch(() => ({}))));
     }
     if (rota === '/vendas-abertas/zerar' && req.method === 'POST') {
       const eu = await usuarioComAlguma(req, [['vendas_trat', 'editar'], ['vendas_abertas', 'editar']], 'Sem permissão para marcar o estoque zerado');
