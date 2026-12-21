@@ -2582,9 +2582,8 @@ async function tratativaVA(eu: Usuario, b: any) {
     const exige = (ok: boolean, msg: string) => { if (!ok) throw new Erro(403, msg); };
     const etapa = (...v: string[]) => { if (!v.includes(st)) throw new Erro(409, `Este pedido já mudou de etapa (agora: ${st}). Recarregue a tela.`); };
     let r: any;
-    // etapa "Zerar estoque": com o SKU marcado para zerar, só cancela/separa depois de zerado no OMIE e no marketplace
-    const zerado = async () => { if (!a?.zerar) return; const [z] = await tx`select omie_em, mkt_em from operacoes.va_zerar where loja = ${loja} and sku = ${sku}`;
-      if (!z?.omie_em || !z?.mkt_em) throw new Erro(409, `Antes, zere o estoque deste SKU ${!z?.omie_em && !z?.mkt_em ? 'no OMIE e no marketplace' : !z?.omie_em ? 'no OMIE' : 'no marketplace'} (etapa Zerar estoque).`); };
+    // 21/12: zerar OMIE/marketplace não trava mais o cancelamento nem a separação: é marcado no mesmo cartão e o quadro só dá o pedido
+    // como concluído quando as duas coisas estiverem feitas
     if (acao === 'cancelar' || acao === 'trocar') {
       exige(com, 'Só o Comercial (Vendas sem estoque · editar) decide'); etapa('aguardando');
       const troca = acao === 'trocar' ? txt(b.sku_troca, 80)?.toUpperCase() : null; if (acao === 'trocar' && !troca) throw new Erro(400, 'Escolha a opção de troca');
@@ -2595,10 +2594,10 @@ async function tratativaVA(eu: Usuario, b: any) {
         : await tx`insert into operacoes.va_tratativas (canal, loja, pedido, sku, pacote, qtd, forma, coleta_dia, status, zerar, sku_troca, endereco, obs, decidido_por, decidido_em)
             values (${canal}, ${loja}, ${pedido}, ${sku}, ${foto.pacote}, ${foto.qtd}, ${foto.forma}, ${foto.coleta}, ${novo}, ${zerar}, ${troca}, ${txt(b.endereco, 120)}, ${txt(b.obs, 500)}, ${eu.login}, now()) returning *`;
     } else if (acao === 'cancelado') {
-      exige(com, 'Só o Comercial confirma o cancelamento'); etapa('cancelar'); await zerado();
+      exige(com, 'Só o Comercial confirma o cancelamento'); etapa('cancelar');   // 21/12: não espera o zerar (vai junto no cartão)
       [r] = await tx`update operacoes.va_tratativas set status = 'concluido', resultado = 'cancelado', concluido_por = ${eu.login}, concluido_em = now(), atualizado_em = now() where id = ${a.id} returning *`;
     } else if (acao === 'separado') {
-      exige(log, 'Só a Logística (Vendas a enviar · editar) dá o OK da separação'); etapa('separar'); await zerado();
+      exige(log, 'Só a Logística (Vendas a enviar · editar) dá o OK da separação'); etapa('separar');
       [r] = await tx`update operacoes.va_tratativas set status = 'concluido', resultado = 'trocado', separado_por = ${eu.login}, separado_em = now(), concluido_por = ${eu.login}, concluido_em = now(),
           endereco = coalesce(${txt(b.endereco, 120)}, endereco), atualizado_em = now() where id = ${a.id} returning *`;
     } else if (acao === 'devolver') {
