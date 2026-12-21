@@ -2477,9 +2477,11 @@ async function itensAbertosVA(lojas: string[]) {
       sep as (select s.cnpj_id, s.pedido_mkt, upper(s.sku) as sku, max(coalesce(s.fim_em, s.feito_em)) as em from operacoes.seenc_acoes s
         where s.tipo = 'separacao' and s.cnpj_id = any(${lojas}::text[]) and s.dia >= current_date - 60 and nullif(s.motivo_abandono, '') is null
           and s.pedido_mkt in (select pedido from it union select pacote from it where pacote is not null) group by 1, 2, 3)
-    select it.*, coalesce(s1.em, s2.em) as separado_em from it
-      left join sep s1 on s1.cnpj_id = it.loja and s1.pedido_mkt = it.pedido and s1.sku = it.sku
-      left join sep s2 on s2.cnpj_id = it.loja and s2.pedido_mkt = it.pacote and s2.sku = it.sku` as any[];
+    -- 21/12: num pacote do ML (vários produtos), o Seenc guarda o pedido inteiro com o n.º de venda de UM dos itens. Então o item conta
+    -- como separado se o Seenc separou o SKU dele em qualquer n.º do mesmo pacote (o dele, o do pacote ou o de outro item do pacote)
+    select it.*, (select max(sp.em) from sep sp where sp.cnpj_id = it.loja and sp.sku = it.sku and (sp.pedido_mkt = it.pedido or sp.pedido_mkt = it.pacote
+        or (it.pacote is not null and sp.pedido_mkt in (select i2.pedido from it i2 where i2.loja = it.loja and i2.pacote = it.pacote)))) as separado_em
+    from it` as any[];
 }
 async function listarVendasAbertasVA(lojaQ: string | null) {
   const lojas = lojaQ && LOJAS_VA.includes(lojaQ.toUpperCase()) ? [lojaQ.toUpperCase()] : LOJAS_VA;
