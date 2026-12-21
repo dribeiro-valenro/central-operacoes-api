@@ -2508,7 +2508,7 @@ async function listarVendasAbertasVA(lojaQ: string | null) {
   // sem estoque em nenhuma loja → sugestões de troca
   const zerados = [...new Set([...skus.filter((k) => !Object.values(estoque[k] || {}).some((v) => v.fisico > 0)), ...faltas.map((f) => f.sku)])];
   return { lojas, cargas, itens, estoque, estoque_em: Object.fromEntries((sync as any[]).map((s) => [s.loja, s.em])),
-    separacoes_em: Object.fromEntries((sepC as any[]).map((s) => [s.loja, s.em])), justificativas: just, sugestoes: await sugestoesVA(zerados), tratativas: await tratativasVA(lojas), faltas,
+    separacoes_em: Object.fromEntries((sepC as any[]).map((s) => [s.loja, s.em])), justificativas: just, sugestoes: await sugestoesVA(zerados), fechadas_seenc: await fecharPeloSeencVA(lojas), tratativas: await tratativasVA(lojas), faltas,
     zerar: await sql`select loja, sku, omie_por, omie_em, mkt_por, mkt_em from operacoes.va_zerar where loja = any(${lojas}::text[])
       and (sku = any(${skus}::text[]) or sku in (select sku from operacoes.va_tratativas where status <> 'concluido' or concluido_em > now() - interval '15 days'))`,
     janela_carteira: JANELA_CARTEIRA_VA, hoje: hojeBRT() };
@@ -2571,6 +2571,38 @@ async function sugestoesVA(skus: string[]) {
   return R;
 }
 // ---- tratativas dos pedidos sem estoque (18/12): o Comercial decide, a Logística separa e dá o OK (quadro como o das Transferências)
+// 21/12: o Seenc fecha sozinho o que já aconteceu lá (a Logística não precisa marcar):
+//  · Trocar → separado: existe separação (sem abandono) do pedido (n.º da venda, do pacote ou de outro item do pacote) e o pedido não está
+//    cancelado no Seenc. Se o SKU separado foi o da troca (ou outro), resultado 'trocado'; se foi o próprio SKU original, o par existia:
+//    resultado 'achado' (aconteceu em 21/12 na D'Rosa: separado às 9h32, antes da decisão das 12h13).
+//  · Cancelado: o status do pedido no Seenc (status_pedido das ações) está "Cancelado" — encerra em qualquer etapa depois da validação
+//    (o cancelamento vem antes: um pedido cancelado não fecha como separado).
+// O nome de quem separou não é gravado: fica "Seenc".
+async function fecharPeloSeencVA(lojas: string[]) {
+  const can = await sql`with c as (
+      select distinct t.id from operacoes.va_tratativas t
+      join operacoes.seenc_acoes s on s.tipo = 'separacao' and s.cnpj_id = t.loja and s.status_pedido ~* 'cancel'
+        and (s.pedido_mkt = t.pedido or s.pedido_mkt = t.pacote)
+        and s.dia >= current_date - 30 and s.dia >= (coalesce(t.decidido_em, t.criado_em) at time zone 'America/Sao_Paulo')::date - 7
+      where t.status in ('aguardando', 'cancelar', 'separar') and t.loja = any(${lojas}::text[]))   -- pedido cancelado no Seenc: encerra em qualquer etapa já decidida/validada
+    update operacoes.va_tratativas t set status = 'concluido', resultado = 'cancelado', concluido_por = 'Seenc', concluido_em = now(), atualizado_em = now()
+    from c where t.id = c.id returning t.id` as any[];
+  const sep = await sql`with m as (
+      select t.id, min(coalesce(s.fim_em, s.feito_em)) as em, bool_or(upper(s.sku) <> upper(t.sku)) as outro_sku
+      from operacoes.va_tratativas t
+      join operacoes.seenc_acoes s on s.tipo = 'separacao' and s.cnpj_id = t.loja and nullif(s.motivo_abandono, '') is null and s.dia >= current_date - 30
+        and s.dia >= (coalesce(t.decidido_em, t.criado_em) at time zone 'America/Sao_Paulo')::date - 7
+        and coalesce(s.status_pedido, '') !~* 'cancel'
+        and (s.pedido_mkt = t.pedido or s.pedido_mkt = t.pacote
+             or (t.pacote is not null and s.pedido_mkt in (select i.pedido from operacoes.va_itens i where i.pacote = t.pacote)))
+      where t.status = 'separar' and t.loja = any(${lojas}::text[])
+      group by t.id)
+    update operacoes.va_tratativas t set status = 'concluido', resultado = case when m.outro_sku then 'trocado' else 'achado' end,
+      separado_por = 'Seenc', separado_em = m.em, concluido_por = 'Seenc', concluido_em = greatest(m.em, coalesce(t.decidido_em, m.em)), atualizado_em = now(),
+      obs = case when m.outro_sku then t.obs else concat_ws(' · ', t.obs, 'Seenc separou o SKU original (o par existia)') end
+    from m where t.id = m.id returning t.id` as any[];
+  return sep.length + can.length;
+}
 async function tratativasVA(lojas: string[]) {
   return await sql`select id, canal, loja, pedido, sku, pacote, qtd::float as qtd, forma, coleta_dia::text as coleta_dia, status, zerar, resultado, sku_troca, endereco, obs, validado_por, validado_em,
       decidido_por, decidido_em, separado_por, separado_em, concluido_por, concluido_em, devolvido_por, devolvido_em, motivo_devolucao, atualizado_em
