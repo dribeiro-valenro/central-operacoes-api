@@ -47,7 +47,8 @@
 //   GET  /vendafunc · /vendafunc/estoque?loja&q · /vendafunc/financeiro?de&ate · /vendafunc/resumo?de=AAAA-MM&ate=AAAA-MM   Venda Funcionários (quadro, estoque para escolher o par, parcelas)
 //   POST /vendafunc/salvar · /vendafunc/status {id, status: separado|entregue|cancelado|voltar} · /vendafunc/baixa {parcela_id, pago_em, valor | estornar}
 //   GET  /vendas-abertas?loja=todas|DIGOS   vendas Coleta/Flex do marketplace ainda a enviar × saldo físico do Seenc (vendas_abertas: ver)
-//   POST /vendas-abertas/tratativa {acao, canal, loja, pedido, sku, ...}   pedido sem estoque: cancelar | trocar (vendas_trat editar) · cancelado (vendas_trat editar)
+//   POST /vendas-abertas/tratativa {acao, canal, loja, pedido, sku, ...}   pedido sem estoque: confirmar | achou (Logística valida a falta 1º)
+//        · cancelar | trocar (vendas_trat editar) · cancelado (vendas_trat editar)
 //        · separado | devolver (vendas_abertas editar) · voltar (vendas_trat editar) — quadro Comercial → Logística
 //   POST /vendas-abertas/falta {canal, loja, pedido, sku, qtd, obs} | {id, remover:true} — falta física lançada à mão (vendas_abertas editar)
 //   POST /vendas-abertas/zerar {loja, sku, sistema: omie|mkt, feito} — estoque zerado no OMIE / no marketplace (vendas_trat ou vendas_abertas editar)
@@ -2571,7 +2572,7 @@ async function sugestoesVA(skus: string[]) {
 }
 // ---- tratativas dos pedidos sem estoque (18/12): o Comercial decide, a Logística separa e dá o OK (quadro como o das Transferências)
 async function tratativasVA(lojas: string[]) {
-  return await sql`select id, canal, loja, pedido, sku, pacote, qtd::float as qtd, forma, coleta_dia::text as coleta_dia, status, zerar, resultado, sku_troca, endereco, obs,
+  return await sql`select id, canal, loja, pedido, sku, pacote, qtd::float as qtd, forma, coleta_dia::text as coleta_dia, status, zerar, resultado, sku_troca, endereco, obs, validado_por, validado_em,
       decidido_por, decidido_em, separado_por, separado_em, concluido_por, concluido_em, devolvido_por, devolvido_em, motivo_devolucao, atualizado_em
     from operacoes.va_tratativas where loja = any(${lojas}::text[]) and (status <> 'concluido' or concluido_em > now() - interval '15 days') order by id` as any[];
 }
@@ -2583,16 +2584,25 @@ async function tratativaVA(eu: Usuario, b: any) {
   const txt = (v: unknown, n: number) => { const x = String(v ?? '').trim(); return x ? x.slice(0, n) : null; };
   return await sql.begin(async (tx: any) => {
     const [a] = await tx`select * from operacoes.va_tratativas where canal = ${canal} and loja = ${loja} and pedido = ${pedido} and sku = ${sku} for update`;
-    const st = a?.status || 'aguardando';
+    const st = a?.status || 'validar';   // 21/12: sem registro = a Logística ainda não validou a falta na prateleira
     const exige = (ok: boolean, msg: string) => { if (!ok) throw new Erro(403, msg); };
     const etapa = (...v: string[]) => { if (!v.includes(st)) throw new Erro(409, `Este pedido já mudou de etapa (agora: ${st}). Recarregue a tela.`); };
     let r: any;
     // 21/12: zerar OMIE/marketplace não trava mais o cancelamento nem a separação: é marcado no mesmo cartão e o quadro só dá o pedido
     // como concluído quando as duas coisas estiverem feitas
-    if (acao === 'cancelar' || acao === 'trocar') {
+    const foto = { pacote: txt(b.pacote, 30), qtd: Number(b.qtd) || null, forma: ['coleta', 'flex'].includes(String(b.forma)) ? String(b.forma) : null, coleta: /^\d{4}-\d{2}-\d{2}$/.test(String(b.coleta_dia || '')) ? String(b.coleta_dia) : null };
+    if (acao === 'confirmar' || acao === 'achou') {
+      // 1ª etapa (21/12): a Logística confere a prateleira. Confirmou a falta → fila do Comercial; achou o par → encerra (separação normal)
+      exige(log, 'Só a Logística (Vendas a enviar · editar) valida a falta'); etapa('validar');
+      const novo = acao === 'confirmar' ? 'aguardando' : 'concluido', res = acao === 'achou' ? 'achado' : null;
+      [r] = a ? await tx`update operacoes.va_tratativas set status = ${novo}, resultado = ${res}, obs = coalesce(${txt(b.obs, 500)}, obs), validado_por = ${eu.login}, validado_em = now(),
+            concluido_por = ${res ? eu.login : null}, concluido_em = ${res ? tx`now()` : null}, atualizado_em = now() where id = ${a.id} returning *`
+        : await tx`insert into operacoes.va_tratativas (canal, loja, pedido, sku, pacote, qtd, forma, coleta_dia, status, resultado, obs, validado_por, validado_em, concluido_por, concluido_em)
+            values (${canal}, ${loja}, ${pedido}, ${sku}, ${foto.pacote}, ${foto.qtd}, ${foto.forma}, ${foto.coleta}, ${novo}, ${res}, ${txt(b.obs, 500)}, ${eu.login}, now(),
+              ${res ? eu.login : null}, ${res ? tx`now()` : null}) returning *`;
+    } else if (acao === 'cancelar' || acao === 'trocar') {
       exige(com, 'Só o Comercial (Vendas sem estoque · editar) decide'); etapa('aguardando');
       const troca = acao === 'trocar' ? txt(b.sku_troca, 80)?.toUpperCase() : null; if (acao === 'trocar' && !troca) throw new Erro(400, 'Escolha a opção de troca');
-      const foto = { pacote: txt(b.pacote, 30), qtd: Number(b.qtd) || null, forma: ['coleta', 'flex'].includes(String(b.forma)) ? String(b.forma) : null, coleta: /^\d{4}-\d{2}-\d{2}$/.test(String(b.coleta_dia || '')) ? String(b.coleta_dia) : null };
       const novo = acao === 'cancelar' ? 'cancelar' : 'separar', zerar = b.zerar === true;
       [r] = a ? await tx`update operacoes.va_tratativas set status = ${novo}, zerar = ${zerar}, resultado = null, sku_troca = ${troca}, endereco = ${txt(b.endereco, 120)}, obs = ${txt(b.obs, 500)},
             decidido_por = ${eu.login}, decidido_em = now(), separado_por = null, separado_em = null, concluido_por = null, concluido_em = null, atualizado_em = now() where id = ${a.id} returning *`
@@ -2630,6 +2640,9 @@ async function faltaVA(eu: Usuario, b: any) {
   const [r] = await sql`insert into operacoes.va_faltas (canal, loja, pedido, sku, qtd, obs, por) values (${canal}, ${loja}, ${pedido}, ${sku}, ${qtd}, ${String(b.obs || '').trim().slice(0, 300) || null}, ${eu.login})
     on conflict (canal, loja, pedido, sku) where removido_em is null do update set qtd = excluded.qtd, obs = excluded.obs, por = excluded.por, em = now()
     returning id, canal, loja, pedido, sku, qtd::float as qtd, obs, por, em`;
+  await sql`insert into operacoes.va_tratativas (canal, loja, pedido, sku, qtd, status, obs, validado_por, validado_em)
+    values (${canal}, ${loja}, ${pedido}, ${sku}, ${qtd}, 'aguardando', ${'Falta física lançada' + (r.obs ? `: ${r.obs}` : '')}, ${eu.login}, now())
+    on conflict (canal, loja, pedido, sku) do nothing`;
   await auditar(eu.login, 'vendas_abertas.falta', `${loja}:${pedido}:${sku}`, null, { qtd, obs: r.obs });
   return { ok: true, falta: r };
 }
