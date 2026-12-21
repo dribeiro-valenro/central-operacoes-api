@@ -2545,13 +2545,20 @@ async function sugestoesVA(skus: string[]) {
         const enderecos = [...c.enderecos].sort((a: any, b: any) => (b.bl4 ? 1 : 0) - (a.bl4 ? 1 : 0) || b.q - a.q).slice(0, 4);   // a ordem final (conferido) é feita depois
         return { sku: c.sku, cor: c.cor, tamanho: c.tamanho, acima: c.n > n, prox, estoque: c.estoque, enderecos, total: Object.values(c.estoque as Record<string, number>).reduce((t, q) => t + q, 0), ord }; })
       .sort((a, b) => a.ord - b.ord || b.total - a.total).slice(0, 16).map(({ ord, ...x }) => x);   // a tela filtra (nº acima liga/desliga) e mostra até 8
-    R[m.sku] = { pai: m.sku_pai, cor: m.cor, tamanho: m.tamanho, opcoes: ops };
+    // 21/12: todas as variações do mesmo modelo com saldo (qualquer cor e número), para o Comercial escolher numa lista em vez de digitar
+    const variantes = [...(porPai.get(m.sku_pai)?.values() || [])].filter((c) => c.sku !== m.sku)
+      .map((c) => { const f = familiaCorVA(c.cor), mesma = semAcentoIS(c.cor) === cor;
+        return { sku: c.sku, cor: c.cor, tamanho: c.tamanho, n: c.n, prox: mesma ? 'mesma' : fam && f === fam ? 'familia' : fam && f && VIZINHAS_VA[fam]?.includes(f) ? 'vizinha' : 'diferente',
+          estoque: c.estoque, enderecos: [...c.enderecos].sort((a: any, b: any) => (b.bl4 ? 1 : 0) - (a.bl4 ? 1 : 0) || b.q - a.q).slice(0, 4),
+          total: Object.values(c.estoque as Record<string, number>).reduce((t, q) => t + q, 0) }; })
+      .sort((a, b) => Math.abs((a.n ?? 99) - n) - Math.abs((b.n ?? 99) - n) || (a.n ?? 0) - (b.n ?? 0) || String(a.cor).localeCompare(String(b.cor))).slice(0, 60);
+    R[m.sku] = { pai: m.sku_pai, cor: m.cor, tamanho: m.tamanho, n, opcoes: ops, variantes };
   }
   // conferência física de cada endereço sugerido (quem foi ver e se o par estava lá); "não achou" vai para o fim da lista
-  const sk = [...new Set(Object.values(R).flatMap((r: any) => r.opcoes.map((o: any) => o.sku)))];
+  const sk = [...new Set(Object.values(R).flatMap((r: any) => [...r.opcoes, ...(r.variantes || [])].map((o: any) => o.sku)))];
   const CF = sk.length ? await sql`select loja, pos, sku, existe, por, em from operacoes.va_conferencias where sku = any(${sk}::text[]) and em > now() - interval '30 days'` as any[] : [];
   const cf = new Map(CF.map((c) => [`${c.loja}|${c.pos}|${c.sku}`, { existe: c.existe, por: c.por, em: c.em }]));
-  for (const r of Object.values(R) as any[]) for (const o of r.opcoes) {
+  for (const r of Object.values(R) as any[]) for (const o of [...r.opcoes, ...(r.variantes || [])]) {
     for (const e of o.enderecos) e.conf = cf.get(`${e.loja}|${e.pos}|${o.sku}`) || null;
     o.enderecos.sort((a: any, b: any) => (a.conf?.existe === false ? 1 : 0) - (b.conf?.existe === false ? 1 : 0) || (b.conf?.existe ? 1 : 0) - (a.conf?.existe ? 1 : 0) || (b.bl4 ? 1 : 0) - (a.bl4 ? 1 : 0) || b.q - a.q);
   }
