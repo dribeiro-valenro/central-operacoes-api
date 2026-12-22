@@ -2724,11 +2724,18 @@ async function justificarVA(eu: Usuario, b: any) {
 async function carteiraVA(loja: string, hoje: string) {
   const ate = addDias(hoje, JANELA_CARTEIRA_VA);
   const [c] = await sql`select max(gerado_em) as gerado_em, count(*)::int as cargas from operacoes.va_cargas where loja = ${loja}`;
-  const I = (await itensAbertosVA([loja])).filter((i) => !i.separado_em && (!i.coleta_dia || i.coleta_dia <= ate));
+  // 22/12: a tela mostra de onde vem (cada plataforma subida em Vendas a enviar) e o que ficou para depois da janela
+  const CG = await sql`select canal, gerado_em, itens, unidades::float as unidades from operacoes.va_cargas where loja = ${loja} order by canal` as any[];
+  const T = (await itensAbertosVA([loja])).filter((i) => !i.separado_em);
+  const I = T.filter((i) => !i.coleta_dia || i.coleta_dia <= ate), depois = T.filter((i) => i.coleta_dia && i.coleta_dia > ate);
+  const porCanal: Record<string, number> = {}; for (const i of I) porCanal[i.canal || 'meli'] = (porCanal[i.canal || 'meli'] || 0) + i.qtd;
   const m = new Map<string, { sku: string; pares: number; produto: null; cor: null; tamanho: null }>();
   for (const i of I) { const x = m.get(i.sku) || { sku: i.sku, pares: 0, produto: null, cor: null, tamanho: null }; x.pares += i.qtd; m.set(i.sku, x); }
   return { linhas: [...m.values()], info: { fonte: 'mkt', pedidos: new Set(I.map((i) => i.pacote || i.pedido)).size, pares: I.reduce((t, i) => t + i.qtd, 0),
-    ate, janela: JANELA_CARTEIRA_VA, gerado_em: c?.gerado_em || null, cargas: c?.cargas || 0 } };
+    ate, janela: JANELA_CARTEIRA_VA, gerado_em: c?.gerado_em || null, cargas: c?.cargas || 0,
+    por_canal: porCanal, relatorios: CG.map((x) => ({ canal: x.canal, gerado_em: x.gerado_em, unidades: x.unidades })),
+    depois: { pares: depois.reduce((t, i) => t + i.qtd, 0), pedidos: new Set(depois.map((i) => i.pacote || i.pedido)).size },
+    sem_data: I.filter((i) => !i.coleta_dia).reduce((t, i) => t + i.qtd, 0) } };
 }
 
 // ================= Ressuprimento - Cross: curva A/B na área de ressuprimento de cada loja =================
@@ -3441,6 +3448,37 @@ async function nomesEST(skus: string[]) {
       union all select sku, produto, 2 from operacoes.rs_vendas where sku = any(${skus}::text[]) and produto is not null) t order by sku, o`;
   return new Map((N as any[]).map((n) => [n.sku, n.produto]));
 }
+// ---------- endereços cadastrados no Seenc (22/12) ----------
+// Armazém de cada loja: a Digos usa o "Galpão" (AR2); Cacal e D'Rosa o "Padrão" (AR1). Vai mudar junto com o Seenc: ajustar aqui.
+const ARMAZEM_END: Record<string, string> = { DIGOS: '2', CACAL: '1', DROSA: '1' };
+async function gravarEnderecosCad(eu: Usuario, b: any) {
+  const loja = String(b.cnpj_id || b.loja || '').toUpperCase(); if (!['DIGOS', 'CACAL', 'DROSA'].includes(loja)) throw new Erro(400, 'Loja inválida');
+  const L = Array.isArray(b.linhas) ? b.linhas : []; if (L.length > 20000) throw new Erro(400, 'No máximo 20.000 endereços por loja');
+  const tx = (v: unknown, n = 40) => { const x = String(v ?? '').trim(); return x ? x.slice(0, n) : null; };
+  const M = new Map<string, any>();
+  for (const l of L) {
+    const end = String(l.endereco || '').trim().toUpperCase().replace(/\s+/g, ''); if (!/^AR\d+-BL\d+-/.test(end)) continue;
+    M.set(end, { cnpj_id: loja, endereco: end.slice(0, 60), predio: end.replace(/-A\d+$/, '').slice(0, 60), tipo: tx(l.tipo), armazem: tx(l.armazem, 10) || (end.match(/^AR(\d+)/) || [])[1] || null,
+      ativo: !/inativ/i.test(String(l.status || 'Ativo')), bloco: tx(l.bloco, 10), rua: tx(l.rua, 10), num_predio: tx(l.predio, 10), andar: tx(l.andar, 10), apto: tx(l.apto, 10),
+      permite_sep: tx(l.permite_sep), skus: Number.isFinite(+l.skus) && String(l.skus ?? '') !== '' ? Math.round(+l.skus) : null,
+      unidades: Number.isFinite(+l.unidades) && String(l.unidades ?? '') !== '' ? +l.unidades : null });
+  }
+  const R = [...M.values()]; if (R.length < 20) throw new Erro(400, `O arquivo veio com só ${R.length} endereço(s) válido(s) (AR…-BL…): é a exportação de Endereços de estoque do Seenc?`);
+  // o arquivo é do armazém certo desta loja? (os endereços começam com AR + número do armazém)
+  const esp = ARMAZEM_END[loja], noArm = R.filter((r) => String(r.endereco).startsWith(`AR${esp}-`)).length;
+  if (esp && noArm < R.length * 0.9) throw new Erro(400, `Os endereços não são do armazém esperado da ${loja} (AR${esp}${loja === 'DIGOS' ? ', Galpão' : ', Padrão'}): ${R.length - noArm} de ${R.length} são de outro. Nada foi substituído.`);
+  const ativos = R.filter((r) => r.ativo).length;
+  const [ant] = await sql`select ativos from operacoes.est_enderecos_cargas where cnpj_id = ${loja} order by id desc limit 1`;
+  if (ant?.ativos && ativos < ant.ativos * 0.5 && !b.forcar) throw new Erro(409, `O arquivo tem ${ativos} endereço(s) ativo(s), menos da metade da carga anterior (${ant.ativos}). Nada foi substituído: confira o arquivo.`);
+  await sql.begin(async (t: any) => {
+    await t`delete from operacoes.est_enderecos_cad where cnpj_id = ${loja}`;
+    for (let i = 0; i < R.length; i += 2000)
+      await t`insert into operacoes.est_enderecos_cad ${t(R.slice(i, i + 2000), 'cnpj_id', 'endereco', 'predio', 'tipo', 'armazem', 'ativo', 'bloco', 'rua', 'num_predio', 'andar', 'apto', 'permite_sep', 'skus', 'unidades')}`;
+    await t`insert into operacoes.est_enderecos_cargas (cnpj_id, por, arquivo, linhas, ativos) values (${loja}, ${eu.login}, ${tx(b.arquivo, 150)}, ${R.length}, ${ativos})`;
+  });
+  await auditar(eu.login, 'estoque.enderecos', loja, null, { linhas: R.length, ativos, arquivo: tx(b.arquivo, 150) });
+  return { ok: true, loja, linhas: R.length, ativos, predios: new Set(R.filter((r) => r.ativo).map((r) => r.predio)).size };
+}
 async function visaoEST(lojaQ: unknown) {
   const lojas = lojasEST(lojaQ), S = await syncsEST(lojas), ids = S.map((x) => Number(x.id));
   const E = ids.length ? await sql`select s.cnpj_id as loja, e.path_endereco as pos, sum(e.estq_fisico)::float as pares, count(distinct e.sku)::int as skus,
@@ -3461,12 +3499,18 @@ async function visaoEST(lojaQ: unknown) {
   const arDoBloco: Record<string, Record<string, number>> = {};
   for (const e of E as any[]) { const m = String(e.pos).match(/^(AR\d+)-BL(\d+)-/); if (m) { const c = (arDoBloco[m[2]] ||= {}); c[m[1]] = (c[m[1]] || 0) + 1; } }
   const vazios: any[] = [], ja = new Set<string>(), donoDe = await donosEST();
+  // 22/12: loja com endereços cadastrados (Seenc) usa o cadastro: todos os prédios ATIVOS aparecem, com ou sem saldo.
+  // Loja sem cadastro carregado continua com o croqui do Layout do galpão.
+  const CG = await sql`select distinct on (cnpj_id) cnpj_id as loja, em, por, arquivo, linhas, ativos from operacoes.est_enderecos_cargas where cnpj_id = any(${lojas}::text[]) order by cnpj_id, id desc` as any[];
+  const comCad = new Set(CG.map((c) => c.loja));
+  const CAD = comCad.size ? await sql`select distinct cnpj_id as loja, predio from operacoes.est_enderecos_cad where ativo and cnpj_id = any(${[...comCad]}::text[])` as any[] : [];
+  for (const c of CAD) { const k = `${c.loja}|${c.predio}`; if (predComEst.has(k) || ja.has(k)) continue; ja.add(k); vazios.push({ loja: c.loja, pos: c.predio, pares: 0, skus: 0, negativos: 0, vazio: true, cad: true }); }
   const LAY = await sql`select bloco, cnpj_id, desenho from operacoes.est_layouts`;
   for (const l of LAY as any[]) {
     const num = numBlocoEST(l.bloco), c = arDoBloco[num] || {}, ar = Object.keys(c).sort((x, y) => c[y] - c[x])[0] || 'AR2';
     for (const p of (l.desenho?.posicoes || []) as any[]) {
       if (p?.rua == null || p?.predio == null) continue;
-      const loja = p.loja || l.cnpj_id; if (!lojas.includes(loja)) continue;   // bloco dividido entre lojas: cada prédio diz de quem é
+      const loja = p.loja || l.cnpj_id; if (!lojas.includes(loja) || comCad.has(loja)) continue;   // bloco dividido entre lojas: cada prédio diz de quem é
       const pos = `${ar}-BL${num}-RUA${p.rua}-P${p.predio}`;
       if (predComEst.has(`${loja}|${pos}`) || ja.has(`${loja}|${pos}`)) continue;
       ja.add(`${loja}|${pos}`); vazios.push({ loja, pos, pares: 0, skus: 0, negativos: 0, vazio: true });
@@ -3483,6 +3527,10 @@ async function visaoEST(lojaQ: unknown) {
   return { hoje: hojeBRT(), lojas, estoques: S.map((x) => ({ loja: x.cnpj_id, em: x.em, origem: x.origem, robo: x.por === 'robo.seenc', linhas: x.linhas })), totais: T, enderecos: [...(E as any[]), ...vazios],
     atualizacoes: (A as any[]).map((a) => ({ ...a, linhas: Number(a.linhas) || 0, total: a.total == null ? null : Number(a.total) })),
     pessoas: (pessoas as any[]).map((p) => ({ id: p.login, nome: p.nome })),
+    cadastro: CG.map((c) => ({ loja: c.loja, em: c.em, por: c.por, arquivo: c.arquivo, linhas: c.linhas, ativos: c.ativos,
+      predios: new Set(CAD.filter((x) => x.loja === c.loja).map((x) => x.predio)).size })),
+    // prédios ativos no cadastro (base do % de inventário das lojas com cadastro)
+    predios_cad: CAD.map((c) => `${c.loja}|${c.predio}`),
     inventarios: Object.fromEntries((I as any[]).map((i) => [i.pos, { em: i.em, por: i.inventariado_por || i.feito_por }])) };
 }
 async function buscaEST(lojaQ: unknown, qRaw: unknown) {
@@ -3874,9 +3922,34 @@ const DISPAROS_ROBO: Record<string, { arquivo: string; inputs: Record<string, st
   estoque: { arquivo: 'estoque.yml', nome: 'estoque por posição', inputs: { modo: 'estoque', lojas: 'DIGOS,CACAL,DROSA' } },
   // 18/12: botão "Inventários + estoque" da Gestão - Estoque: inventários de hoje (viram fichas sozinhos) e, em seguida, o estoque
   inventario: { arquivo: 'seenc.yml', nome: 'inventários de hoje + estoque', inputs: { modo: 'completo', acoes: 'Inventários', periodo: 'hoje', lojas: 'DIGOS,CACAL,DROSA' }, depois: 'estoque' },
+  // 22/12: Cadastros › Endereços de estoque (Digos: armazém Galpão; Cacal e D'Rosa: Padrão) → base do % de inventário
+  enderecos: { arquivo: 'estoque.yml', nome: 'endereços cadastrados', inputs: { modo: 'enderecos', lojas: 'DIGOS,CACAL,DROSA' } },
 };
-async function dispararRobo(tipo: string, por: string) {
+// 22/12: rodadas do robô em andamento ou na fila (GitHub Actions). O GitHub já põe uma atrás da outra (concurrency "robo-seenc"),
+// mas quem clicava não sabia e pedia de novo: agora a tela mostra e o disparo pela tela é recusado enquanto houver uma rodando.
+let cacheRodando: { em: number; v: any[] } | null = null;
+async function roboRodando(fresco = false) {
+  if (!fresco && cacheRodando && Date.now() - cacheRodando.em < 15e3) return cacheRodando.v;
+  const tok = (Deno.env.get('GITHUB_ROBO_TOKEN') || '').trim(); if (!tok) return [];
+  let runs: any[] = [];
+  try {
+    const r = await fetch(`https://api.github.com/repos/${ROBO_REPO}/actions/runs?per_page=15`, { headers: { Authorization: `Bearer ${tok}`,
+      Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28', 'User-Agent': 'valenro-operacoes' }, signal: AbortSignal.timeout(8e3) });
+    if (r.ok) runs = ((await r.json()).workflow_runs || []).filter((x: any) => x.status !== 'completed' && Date.now() - +new Date(x.created_at) < 2 * 3600e3);
+  } catch { return cacheRodando?.v || []; }
+  // o que foi pedido: o disparo registrado mais perto (antes) da criação de cada rodada
+  const D = runs.length ? await sql`select tipo, por, em from operacoes.robo_disparos where ok and em > now() - interval '3 hours' order by em desc` as any[] : [];
+  const v = runs.map((x: any) => { const c = +new Date(x.created_at), d = D.find((k) => +new Date(k.em) <= c + 60e3);
+    return { workflow: x.name, status: x.status, desde: x.run_started_at || x.created_at, tipo: d?.tipo || null, nome: DISPAROS_ROBO[d?.tipo]?.nome || x.name, por: d?.por || null }; });
+  cacheRodando = { em: Date.now(), v }; return v;
+}
+async function dispararRobo(tipo: string, por: string, travaTela = false) {
   const d = DISPAROS_ROBO[tipo]; if (!d) throw new Erro(400, 'Tipo de disparo inválido');
+  if (travaTela) {   // pela tela: não deixa empilhar rodada enquanto outra roda (o agendamento e o "depois" não passam aqui)
+    const R = await roboRodando(true);
+    if (R.length) { const x = R[0], h = new Date(+new Date(x.desde) - 3 * 3600e3).toISOString().slice(11, 16);
+      throw new Erro(409, `O robô já está ${x.status === 'in_progress' ? 'rodando' : 'na fila'}: ${x.nome}${x.por ? ` (pedido por ${x.por})` : ''}, desde ${h}. Aguarde terminar para pedir outra rodada${R.length > 1 ? ` (há ${R.length} rodadas na fila)` : ''}.`); }
+  }
   const tok = (Deno.env.get('GITHUB_ROBO_TOKEN') || '').trim();
   if (!tok) throw new Erro(400, 'Falta o segredo GITHUB_ROBO_TOKEN no Supabase (Edge Functions › Secrets): sem ele o portal não consegue chamar o robô');
   // trava: o mesmo disparo pedido há menos de 10 min (clique repetido, cron + botão) não dispara de novo
@@ -6292,7 +6365,7 @@ Deno.serve(async (req) => {
     }
     // robô do GitHub Actions que baixa o relatório "Ações de usuários" do Seenc: mesma carga da tela Dados do Seenc,
     // autenticada pelo segredo OPERACOES_ROBO_SECRET (cabeçalho x-robo-secret), gravada no nome de "robo.seenc"
-    if ((rota.startsWith('/robo/seenc/carga') || rota === '/robo/estoque/arquivo' || rota === '/robo/vendas/arquivo') && req.method === 'POST') {
+    if ((rota.startsWith('/robo/seenc/carga') || rota === '/robo/estoque/arquivo' || rota === '/robo/vendas/arquivo' || rota === '/robo/enderecos/arquivo') && req.method === 'POST') {
       // espaços/quebras de linha nas pontas não contam (é comum colar o segredo com um Enter no fim)
       const seg = (Deno.env.get('OPERACOES_ROBO_SECRET') || '').trim(), hdr = (req.headers.get('x-robo-secret') || '').trim();
       if (!seg) throw new Erro(401, 'Robô não autorizado: o segredo OPERACOES_ROBO_SECRET não está configurado no Supabase (Edge Functions › Secrets)');
@@ -6302,6 +6375,7 @@ Deno.serve(async (req) => {
       const eu: Usuario = { login: 'robo.seenc', nome: 'Robô Seenc', perfil: 'robo', permissoes: {} };
       // estoque por endereço baixado pelo robô: mesma carga do upload manual (em partes de 5.000 linhas; a última com fim=true)
       if (rota === '/robo/estoque/arquivo') return json(await cargaArquivoRS(eu, await req.json().catch(() => ({}))));
+      if (rota === '/robo/enderecos/arquivo') return json(await gravarEnderecosCad(eu, await req.json().catch(() => ({}))));
       // "Vendas por variação" (mês e ano, só cross) baixado pelo robô: mesma carga do botão "⇪ Vendas do Seenc"
       if (rota === '/robo/vendas/arquivo') return json(await cargaVendasRS(eu, await req.json().catch(() => ({}))));
       const corpo = await req.json().catch(() => ({}));
@@ -6382,6 +6456,10 @@ Deno.serve(async (req) => {
       const de = d(url.searchParams.get('de'), addDias(h, -30)), ate = d(url.searchParams.get('ate'), h);
       if (de > ate) throw new Erro(400, 'Período inválido');
       const tp = url.searchParams.get('tipo'); return json(await movsIns(de, ate, ['entrada', 'saida', 'inventario'].includes(String(tp)) ? String(tp) : null));
+    }
+    if (rota === '/estoque/cadastro-enderecos' && req.method === 'POST') {
+      const eu = await usuarioDaRequisicao(req, 'estoque', 'editar');
+      return json(await gravarEnderecosCad(eu, await req.json().catch(() => ({}))));
     }
     if (rota === '/estoque' && req.method === 'GET') {
       await usuarioDaRequisicao(req, 'estoque', 'ver');
@@ -6571,10 +6649,15 @@ Deno.serve(async (req) => {
       const b = await req.json().catch(() => ({}));
       if (seg && hdr && hdr === seg) return json(await dispararRobo(String(b.tipo || ''), 'agendamento'));
       const eu = await usuarioComAlguma(req, [['estoque', 'editar'], ['ressuprimento', 'editar'], ['vendas_abertas', 'editar']]);
-      if (!['ressuprimento', 'estoque', 'inventario'].includes(String(b.tipo))) throw new Erro(400, 'Pela tela só dá para pedir o estoque, os inventários ou o ressuprimento');
+      if (!['ressuprimento', 'estoque', 'inventario', 'enderecos'].includes(String(b.tipo))) throw new Erro(400, 'Pela tela só dá para pedir o estoque, os inventários, os endereços ou o ressuprimento');
       // quem só edita Vendas a enviar pode pedir só a rodada estoque + separações (o botão daquela tela)
       if (String(b.tipo) !== 'ressuprimento' && !pode(eu, 'estoque', 'editar') && !pode(eu, 'ressuprimento', 'editar')) throw new Erro(403, 'Sem permissão para este disparo');
-      return json(await dispararRobo(String(b.tipo), eu.login));
+      if (String(b.tipo) === 'enderecos' && !pode(eu, 'estoque', 'editar')) throw new Erro(403, 'Sem permissão para este disparo');
+      return json(await dispararRobo(String(b.tipo), eu.login, true));
+    }
+    if (rota === '/robo/status' && req.method === 'GET') {
+      await usuarioComAlguma(req, [['estoque', 'ver'], ['ressuprimento', 'ver'], ['vendas_abertas', 'ver']]);
+      return json({ rodando: await roboRodando() });
     }
     if (rota === '/robo/disparos' && req.method === 'GET') {
       await usuarioComAlguma(req, [['estoque', 'ver'], ['ressuprimento', 'ver']]);
