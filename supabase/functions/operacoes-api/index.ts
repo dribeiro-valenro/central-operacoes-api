@@ -2659,6 +2659,17 @@ async function tratativaVA(eu: Usuario, b: any) {
     return { ok: true, tratativa: { ...r, id: Number(r.id), qtd: r.qtd == null ? null : Number(r.qtd) } };
   });
 }
+// Busca de SKU pelo começo do código (lançar falta física): variações cadastradas da loja com o saldo físico atual no Seenc.
+async function skusVA(loja0: string | null, q0: string | null) {
+  const loja = String(loja0 || '').toUpperCase(), q = String(q0 || '').trim().toUpperCase().replace(/[%_\\]/g, '');
+  if (!LOJAS_VA.includes(loja)) throw new Erro(400, 'Loja inválida');
+  if (q.length < 4) return { skus: [] };
+  const skus = await sql`select p.sku, max(p.nome) as nome, max(p.cor) as cor, max(p.tamanho) as tamanho, max(p.sku_pai) as sku_pai,
+      coalesce((select sum(e.estq_fisico) from operacoes.rs_estoque e where e.sku = p.sku and e.cnpj_id = ${loja}
+        and e.sync_id = (select max(id) from operacoes.rs_sync where status = 'ok' and cnpj_id = ${loja})), 0)::float as saldo
+    from operacoes.cad_produtos p where p.cnpj_id = ${loja} and upper(p.sku) like ${q + '%'} group by p.sku order by p.sku limit 200`;
+  return { skus, mais: skus.length >= 200 };
+}
 async function faltaVA(eu: Usuario, b: any) {
   if (b.remover) {
     const [r] = await sql`update operacoes.va_faltas set removido_por = ${eu.login}, removido_em = now() where id = ${Number(b.id) || 0} and removido_em is null returning id, loja, sku, pedido`;
@@ -6479,6 +6490,10 @@ Deno.serve(async (req) => {
     if (rota === '/vendas-abertas/tratativa' && req.method === 'POST') {
       const eu = await usuarioComAlguma(req, [['vendas_trat', 'editar'], ['vendas_abertas', 'editar']], 'Sem permissão para mexer nas tratativas');
       return json(await tratativaVA(eu, await req.json().catch(() => ({}))));
+    }
+    if (rota === '/vendas-abertas/skus' && req.method === 'GET') {
+      await usuarioDaRequisicao(req, 'vendas_abertas', 'editar');
+      return json(await skusVA(url.searchParams.get('loja'), url.searchParams.get('q')));
     }
     if (rota === '/vendas-abertas/falta' && req.method === 'POST') {
       const eu = await usuarioDaRequisicao(req, 'vendas_abertas', 'editar');
