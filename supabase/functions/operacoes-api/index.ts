@@ -2840,7 +2840,7 @@ async function salvarConfigRS(eu: Usuario, b: any) {
   if (!areas.length) throw new Erro(400, 'Informe ao menos um endereço da área (ex.: BL4)');
   const dc = (x: unknown, nome: string) => x === '' || x == null ? null : Math.round(n(x, 7, 120, nome));
   const v = { areas, dias_curva: Math.round(n(b.dias_curva, 7, 120, 'Janela da classificação ABC')), dias_a: dc(b.dias_a, 'Dias de venda da curva A'), dias_b: dc(b.dias_b, 'Dias de venda da curva B'), dias_c: dc(b.dias_c, 'Dias de venda da curva C'),
-    base_curva: ['sep', 'mix', 'api', 'seenc'].includes(String(b.base_curva)) ? String(b.base_curva) : 'sep', corte_a: n(b.corte_a, 50, 95, 'Corte A'), corte_b: n(b.corte_b, 60, 100, 'Corte B'),
+    base_curva: gravaBaseRS(b.base_curva), corte_a: n(b.corte_a, 50, 95, 'Corte A'), corte_b: n(b.corte_b, 60, 100, 'Corte B'),
     cobertura_a: n(b.cobertura_a, 0.5, 10, 'Cobertura A'), cobertura_b: n(b.cobertura_b, 0, 10, 'Cobertura B'), cobertura_c: n(b.cobertura_c ?? 0, 0, 10, 'Cobertura C'), minimo_sku: Math.round(n(b.minimo_sku ?? 1, 0, 50, 'Mínimo por SKU')),
     capacidade_pares: b.capacidade_pares === '' || b.capacidade_pares == null ? null : Math.round(n(b.capacidade_pares, 1, 1e6, 'Capacidade')),
     mapa: String(b.mapa ?? '').trim().slice(0, 2000) || null, bloqueios: String(b.bloqueios ?? '').trim().slice(0, 2000) || null,
@@ -2960,6 +2960,9 @@ async function vendasFullRS(loja: string, de: string, ate: string) {
   const m = new Map<string, { pares: number; pedidos: number; produto: string | null }>((F as any[]).map((f) => [f.sku, { pares: Number(f.pares), pedidos: Number(f.pedidos), produto: f.produto }]));
   return { m, desde: r?.desde || null, dias: r?.dias || 0, pedidos: r?.pedidos || 0, pares: [...m.values()].reduce((t, v) => t + v.pares, 0) };
 }
+// base da curva: valor salvo (rs_config) ↔ valor da tela. Tela: sepva | sep | mix | api | seenc. Salvo: "sep"/"auto"/"mix" antigos = sepva; sep_so = só Separações.
+const baseSalvaRS = (v: unknown) => { const s = String(v || ''); return s === 'sep_so' ? 'sep' : ['api', 'seenc'].includes(s) ? s : 'sepva'; };
+const gravaBaseRS = (v: unknown) => { const s = String(v || ''); return s === 'sep' ? 'sep_so' : ['sepva', 'api', 'seenc', 'mix'].includes(s) ? s : 'sepva'; };
 async function calcularRS(loja: string, diasQ: number | null, baseQ: string | null = null, fullQ = false) {
   if (!LOJAS_WEESU[loja]) throw new Erro(400, 'Loja inválida');
   const hoje = hojeBRT();
@@ -2987,17 +2990,25 @@ async function calcularRS(loja: string, diasQ: number | null, baseQ: string | nu
   // fonte das vendas: a escolhida na tela agora (só para ver) ou a salva nos parâmetros; "auto" = relatório do Seenc enquanto a API tiver menos de 14 dias
   // "mix" (padrão) = API + Seenc sem duplicar; "auto" antigo vira mix
   // 09/12/2026: padrão = separações (Douglas). "mix" salvo antes vira "sep"; as outras continuam escolhíveis para comparar
-  const pedida = ['api', 'seenc', 'mix', 'sep'].includes(String(baseQ)) ? String(baseQ) : ['auto', 'mix'].includes(cfg.base_curva) ? 'sep' : cfg.base_curva;
-  const base = pedida === 'seenc' ? (meses.length ? 'seenc' : 'api') : pedida === 'api' ? 'api' : pedida === 'sep' ? 'sep' : 'mix';
+  // 22/12: padrão = Separações + Vendas a enviar (sepva). O "sep" salvo antes vale como sepva; "só Separações" fica salvo como sep_so.
+  const salvaRS = baseSalvaRS(cfg.base_curva);
+  const pedida = ['api', 'seenc', 'mix', 'sep', 'sepva'].includes(String(baseQ)) ? String(baseQ) : salvaRS;
+  const base = pedida === 'seenc' ? (meses.length ? 'seenc' : 'api') : pedida === 'api' ? 'api' : pedida === 'sep' ? 'sep' : pedida === 'sepva' ? 'sepva' : 'mix';
+  // vendas a enviar ainda não separadas (todas as plataformas subidas em Vendas a enviar): somam na curva quando a base é sepva
+  const VA = base === 'sepva' ? (await itensAbertosVA([loja])).filter((i: any) => !i.separado_em) : [];
+  const somaVA = (vendas: Map<string, any>) => { for (const i of VA) { const v = vendas.get(i.sku) || { pares: 0, pedidos: 0, produto: null, cor: null, tamanho: null };
+    v.pares += Number(i.qtd) || 0; v.pedidos += 1; vendas.set(i.sku, v); } };
   const [apiIni] = await sql`select min(data_venda)::text as d from operacoes.is_itens where cnpj_id = ${loja}`;
   let diasDado = Math.max(1, cob?.dias_com_dado || 0), mesBase: string | null = null;
   let baseInfo: Record<string, unknown> = { fonte: 'api', de: ini, ate: fimD, dias: cob?.dias_com_dado || 0, primeiro: cob?.primeiro || null };
   let dem: any[]; let mix: Awaited<ReturnType<typeof vendasMixRS>> | null = null, apiParadaRS: string | null | undefined = undefined;
-  if (base === 'sep') {
+  if (base === 'sep' || base === 'sepva') {
     mix = await separacoesRS(loja, hoje, dias) as any;
+    if (base === 'sepva') somaVA(mix!.vendas);
     diasDado = Math.max(1, mix!.dias);
     const sp = mix as any;
-    baseInfo = { fonte: 'sep', de: sp.de, ate: sp.ate, dias: sp.dias, dias_completos: sp.diasCompletos, hoje_pares: sp.hoje.pares, hoje_ultima: sp.hoje.ultima, hoje_fracao: sp.hoje.fracao };
+    baseInfo = { fonte: 'sep', de: sp.de, ate: sp.ate, dias: sp.dias, dias_completos: sp.diasCompletos, hoje_pares: sp.hoje.pares, hoje_ultima: sp.hoje.ultima, hoje_fracao: sp.hoje.fracao,
+      vendas_a_enviar: base === 'sepva' ? { pares: VA.reduce((t: number, i: any) => t + (Number(i.qtd) || 0), 0), pedidos: new Set(VA.map((i: any) => i.pacote || i.pedido)).size, skus: new Set(VA.map((i: any) => i.sku)).size } : null };
     dem = [...mix!.vendas.entries()].filter(([, v]) => v.pares > 0).map(([sku, v]) => ({ sku, pares: v.pares, pedidos: Math.round(v.pedidos), produto: v.produto, cor: v.cor, tamanho: v.tamanho }));
   } else if (base === 'mix') {
     // API de pedidos parada (último dia com pedidos mais velho que anteontem): a janela inteira sai do relatório do Seenc (robô), sem buraco de dias
@@ -3073,9 +3084,10 @@ async function calcularRS(loja: string, diasQ: number | null, baseQ: string | nu
   // venda média por curva: cada curva usa a sua janela de dias (só na base API; no relatório do Seenc vale o período do relatório)
   const janDias = { A: cfg.dias_a || dias, B: cfg.dias_b || dias, C: cfg.dias_c || dias } as Record<string, number>;
   let janelas: Record<string, { dias: number; com_dado: number; de: string }> | null = null; const vendaJan = new Map<string, Record<string, number>>();
-  if ((base === 'mix' || base === 'sep') && (janDias.A !== dias || janDias.B !== dias || janDias.C !== dias)) {
+  if ((base === 'mix' || base === 'sep' || base === 'sepva') && (janDias.A !== dias || janDias.B !== dias || janDias.C !== dias)) {
     janelas = {} as any;
-    for (const k of ['A', 'B', 'C']) { const x = janDias[k] === dias ? mix! : base === 'sep' ? await separacoesRS(loja, hoje, janDias[k]) as any : await vendasMixRS(loja, hoje, janDias[k], apiIni?.d || null);
+    for (const k of ['A', 'B', 'C']) { const x = janDias[k] === dias ? mix! : base === 'sep' || base === 'sepva' ? await separacoesRS(loja, hoje, janDias[k]) as any : await vendasMixRS(loja, hoje, janDias[k], apiIni?.d || null);
+      if (base === 'sepva' && janDias[k] !== dias) somaVA(x.vendas);
       janelas![k] = { dias: janDias[k], com_dado: x.dias, de: x.de, dias_api: x.diasApi, dias_seenc: x.diasSeenc } as any;
       for (const [sku, v] of x.vendas) { const e = vendaJan.get(sku) || { A: 0, B: 0, C: 0 }; e[k] = v.pares; vendaJan.set(sku, e); } }
   } else if (base === 'api' && (janDias.A !== dias || janDias.B !== dias || janDias.C !== dias)) {
@@ -3185,7 +3197,7 @@ async function calcularRS(loja: string, diasQ: number | null, baseQ: string | nu
     pct_vendido_area: totalPares ? Math.round(vendidoComArea / totalPares * 1000) / 10 : null, pares_periodo: totalPares,
   };
   const [fd] = await sql`select min(data_venda)::text as d from operacoes.is_itens_full where cnpj_id = ${loja}`;
-  return { loja, hoje, dias, janelas, historico, full: fullInfo, full_desde: fd?.d || null, api_desde: apiIni?.d || null, base_salva: ['auto', 'mix'].includes(cfg.base_curva) ? 'sep' : cfg.base_curva, base_info: baseInfo, estoque_info: estoqueInfo, carteira_info: carteiraInfo, pedidos_api_em: ultApi?.em || null, dias_com_dado: cob?.dias_com_dado || 0, base, mes_base: mesBase, meses_seenc: meses, dias_base: diasDado, primeiro_dia: cob?.primeiro || null, config: cfg, estoque: sync || null, atualizando: pend || null,
+  return { loja, hoje, dias, janelas, historico, full: fullInfo, full_desde: fd?.d || null, api_desde: apiIni?.d || null, base_salva: salvaRS, base_info: baseInfo, estoque_info: estoqueInfo, carteira_info: carteiraInfo, pedidos_api_em: ultApi?.em || null, dias_com_dado: cob?.dias_com_dado || 0, base, mes_base: mesBase, meses_seenc: meses, dias_base: diasDado, primeiro_dia: cob?.primeiro || null, config: cfg, estoque: sync || null, atualizando: pend || null,
     credencial: false, kpi, ocupacao: ocup, linhas: L.filter((x) => x.curva !== 'S' || x.na_area > 0 || x.repor > 0 || x.sem_saldo > 0).map(({ area_pos: _a, ...x }) => x) };
 }
 
@@ -6673,7 +6685,8 @@ Deno.serve(async (req) => {
     }
     if (rota === '/ressuprimento/config/base' && req.method === 'POST') {
       const eu = await usuarioDaRequisicao(req, 'ressuprimento', 'editar'), b = await req.json().catch(() => ({}));
-      const loja = String(b.cnpj_id || ''), base = String(b.base_curva || ''); if (!LOJAS_WEESU[loja] || !['sep', 'mix', 'api', 'seenc'].includes(base)) throw new Erro(400, 'Loja ou fonte inválida');
+      const loja = String(b.cnpj_id || ''), base0 = String(b.base_curva || ''); if (!LOJAS_WEESU[loja] || !['sep', 'sepva', 'mix', 'api', 'seenc'].includes(base0)) throw new Erro(400, 'Loja ou fonte inválida');
+      const base = gravaBaseRS(base0);
       await sql`insert into operacoes.rs_config (cnpj_id, base_curva, atualizado_em, atualizado_por) values (${loja}, ${base}, now(), ${eu.login})
         on conflict (cnpj_id) do update set base_curva = excluded.base_curva, atualizado_em = now(), atualizado_por = excluded.atualizado_por`;
       await auditar(eu.login, 'ressuprimento.config.base', loja, null, { base_curva: base });
