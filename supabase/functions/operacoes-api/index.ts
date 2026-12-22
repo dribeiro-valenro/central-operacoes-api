@@ -2509,7 +2509,7 @@ async function listarVendasAbertasVA(lojaQ: string | null) {
   const zerados = [...new Set([...skus.filter((k) => !Object.values(estoque[k] || {}).some((v) => v.fisico > 0)), ...faltas.map((f) => f.sku)])];
   return { lojas, cargas, itens, estoque, estoque_em: Object.fromEntries((sync as any[]).map((s) => [s.loja, s.em])),
     separacoes_em: Object.fromEntries((sepC as any[]).map((s) => [s.loja, s.em])), justificativas: just, sugestoes: await sugestoesVA(zerados), fechadas_seenc: await fecharPeloSeencVA(lojas), tratativas: await tratativasVA(lojas), faltas,
-    zerar: await sql`select loja, sku, omie_por, omie_em, mkt_por, mkt_em from operacoes.va_zerar where loja = any(${lojas}::text[])
+    zerar: await sql`select loja, sku, omie_por, omie_em, mkt_por, mkt_em, seenc_por, seenc_em from operacoes.va_zerar where loja = any(${lojas}::text[])
       and (sku = any(${skus}::text[]) or sku in (select sku from operacoes.va_tratativas where status <> 'concluido' or concluido_em > now() - interval '15 days'))`,
     janela_carteira: JANELA_CARTEIRA_VA, hoje: hojeBRT() };
 }
@@ -2689,11 +2689,33 @@ async function faltaVA(eu: Usuario, b: any) {
   await auditar(eu.login, 'vendas_abertas.falta', `${loja}:${pedido}:${sku}`, null, { qtd, obs: r.obs });
   return { ok: true, falta: r };
 }
+// 22/12: aba "Zerar estoque" — todo o histórico de SKUs que precisam de ajuste nos sistemas, um por loja+SKU:
+// tratativas em que o Comercial marcou zerar (menos "par encontrado") + faltas físicas lançadas à mão (essas também no Seenc).
+async function listaZerarVA(lojaQ: string | null) {
+  const lojas = !lojaQ || lojaQ === 'todas' ? LOJAS_VA : LOJAS_VA.filter((l) => l === String(lojaQ).toUpperCase());
+  const L = await sql`with base as (
+      select t.loja, upper(t.sku) as sku, t.canal, t.pedido, coalesce(t.decidido_em, t.validado_em, t.criado_em) as em, false as manual
+        from operacoes.va_tratativas t where t.zerar and coalesce(t.resultado, '') <> 'achado' and t.loja = any(${lojas}::text[])
+      union all
+      select f.loja, upper(f.sku), f.canal, f.pedido, f.em, true from operacoes.va_faltas f
+        where f.removido_em is null and f.loja = any(${lojas}::text[])
+          and not exists (select 1 from operacoes.va_tratativas t where t.canal = f.canal and t.loja = f.loja and t.pedido = f.pedido and t.sku = f.sku and t.resultado = 'achado'))
+    select b.loja, b.sku, array_agg(distinct b.pedido) as pedidos, array_agg(distinct b.canal) as canais, bool_or(b.manual) as manual, min(b.em) as desde,
+      (select max(p.nome) from operacoes.cad_produtos p where p.cnpj_id = b.loja and p.sku = b.sku) as nome,
+      z.omie_em, z.omie_por, z.mkt_em, z.mkt_por, z.seenc_em, z.seenc_por
+    from base b left join operacoes.va_zerar z on z.loja = b.loja and z.sku = b.sku
+    group by b.loja, b.sku, z.omie_em, z.omie_por, z.mkt_em, z.mkt_por, z.seenc_em, z.seenc_por order by min(b.em) desc limit 3000`;
+  return { itens: L };
+}
 async function zerarVA(eu: Usuario, b: any) {
   const loja = String(b.loja || '').toUpperCase(), sku = String(b.sku || '').trim().toUpperCase().slice(0, 80), sis = String(b.sistema || '');
-  if (!LOJAS_VA.includes(loja) || !sku || !['omie', 'mkt'].includes(sis)) throw new Erro(400, 'Loja, SKU ou sistema inválido');
+  if (!LOJAS_VA.includes(loja) || !sku || !['omie', 'mkt', 'seenc'].includes(sis)) throw new Erro(400, 'Loja, SKU ou sistema inválido');
   const feito = b.feito !== false, por = feito ? eu.login : null;
-  const [r] = sis === 'omie'
+  // 22/12: Seenc (falta física lançada à mão: o Seenc mostra saldo que não existe)
+  const [r] = sis === 'seenc'
+    ? await sql`insert into operacoes.va_zerar (loja, sku, seenc_por, seenc_em) values (${loja}, ${sku}, ${por}, ${feito ? sql`now()` : null})
+        on conflict (loja, sku) do update set seenc_por = excluded.seenc_por, seenc_em = excluded.seenc_em returning *`
+    : sis === 'omie'
     ? await sql`insert into operacoes.va_zerar (loja, sku, omie_por, omie_em) values (${loja}, ${sku}, ${por}, ${feito ? sql`now()` : null})
         on conflict (loja, sku) do update set omie_por = excluded.omie_por, omie_em = excluded.omie_em returning *`
     : await sql`insert into operacoes.va_zerar (loja, sku, mkt_por, mkt_em) values (${loja}, ${sku}, ${por}, ${feito ? sql`now()` : null})
@@ -6588,6 +6610,10 @@ Deno.serve(async (req) => {
     if (rota === '/vendas-abertas/falta' && req.method === 'POST') {
       const eu = await usuarioDaRequisicao(req, 'vendas_abertas', 'editar');
       return json(await faltaVA(eu, await req.json().catch(() => ({}))));
+    }
+    if (rota === '/vendas-abertas/zerar/lista' && req.method === 'GET') {
+      await usuarioComAlguma(req, [['vendas_abertas', 'ver'], ['vendas_trat', 'ver']], 'Sem acesso a Vendas a enviar');
+      return json(await listaZerarVA(url.searchParams.get('loja')));
     }
     if (rota === '/vendas-abertas/zerar' && req.method === 'POST') {
       const eu = await usuarioComAlguma(req, [['vendas_trat', 'editar'], ['vendas_abertas', 'editar']], 'Sem permissão para marcar o estoque zerado');
