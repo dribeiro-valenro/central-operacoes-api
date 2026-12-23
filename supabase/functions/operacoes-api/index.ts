@@ -2616,7 +2616,14 @@ async function tratativaVA(eu: Usuario, b: any) {
   const txt = (v: unknown, n: number) => { const x = String(v ?? '').trim(); return x ? x.slice(0, n) : null; };
   return await sql.begin(async (tx: any) => {
     const [a] = await tx`select * from operacoes.va_tratativas where canal = ${canal} and loja = ${loja} and pedido = ${pedido} and sku = ${sku} for update`;
-    const st = a?.status || 'validar';   // 21/12: sem registro = a Logística ainda não validou a falta na prateleira
+    let st = a?.status || 'validar';   // 21/12: sem registro = a Logística ainda não validou a falta na prateleira
+    // 23/12: sem registro, mas a Logística conferiu na prateleira um par de troca do mesmo modelo (✓ está lá) → já está com o Comercial
+    // (a tela mostra o cartão em "Aguardando o Comercial"; antes o servidor recusava com "agora: validar")
+    if (!a && (acao === 'cancelar' || acao === 'trocar')) {
+      const [cf] = await tx`select 1 from operacoes.va_conferencias c where c.existe and c.sku in (select p2.sku from operacoes.cad_produtos p1
+          join operacoes.cad_produtos p2 on p2.sku_pai = p1.sku_pai where p1.sku = ${sku} and p1.sku_pai is not null) limit 1`;
+      if (cf) st = 'aguardando';
+    }
     const exige = (ok: boolean, msg: string) => { if (!ok) throw new Erro(403, msg); };
     const etapa = (...v: string[]) => { if (!v.includes(st)) throw new Erro(409, `Este pedido já mudou de etapa (agora: ${st}). Recarregue a tela.`); };
     let r: any;
