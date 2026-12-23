@@ -2492,7 +2492,7 @@ async function listarVendasAbertasVA(lojaQ: string | null) {
   const itens = await itensAbertosVA(lojas);
   // saldo físico do Seenc (estoque atual de cada loja) dos SKUs vendidos: todas as lojas (para sugerir transferência) e, na Digos, quanto está na área
   // faltas físicas lançadas à mão (o Seenc diz que tem, a prateleira não): o SKU entra como sem estoque e ganha sugestões
-  const faltas = await sql`select id, canal, loja, pedido, sku, qtd::float as qtd, obs, por, em from operacoes.va_faltas where removido_em is null and loja = any(${lojas}::text[]) order by id` as any[];
+  const faltas = await sql`select id, canal, loja, pedido, sku, qtd::float as qtd, obs, por, em, troca_sku, troca_end from operacoes.va_faltas where removido_em is null and loja = any(${lojas}::text[]) order by id` as any[];
   const skus = [...new Set([...itens.map((i) => i.sku), ...faltas.map((f) => f.sku)])];
   const est = skus.length ? await sql`select e.cnpj_id as loja, e.sku, e.path_endereco as pos, sum(e.estq_fisico)::float as q from operacoes.rs_estoque e
       where e.sku = any(${skus}::text[]) and e.sync_id in (select max(id) from operacoes.rs_sync where status = 'ok' group by cnpj_id) group by 1, 2, 3` as any[] : [];
@@ -2671,18 +2671,26 @@ async function skusVA(loja0: string | null, q0: string | null) {
   return { skus, mais: skus.length >= 200 };
 }
 async function faltaVA(eu: Usuario, b: any) {
-  if (b.remover) {
-    const [r] = await sql`update operacoes.va_faltas set removido_por = ${eu.login}, removido_em = now() where id = ${Number(b.id) || 0} and removido_em is null returning id, loja, sku, pedido`;
-    if (!r) throw new Erro(404, 'Falta não encontrada (já removida?)');
-    await auditar(eu.login, 'vendas_abertas.falta.remover', `${r.loja}:${r.pedido}:${r.sku}`, null, null); return { ok: true };
+  if (b.remover) {   // 23/12: cancelar o lançamento também tira a tratativa que ele abriu, se o Comercial ainda não decidiu
+    const [f] = await sql`select id, canal, loja, sku, pedido from operacoes.va_faltas where id = ${Number(b.id) || 0} and removido_em is null`;
+    if (!f) throw new Erro(404, 'Falta não encontrada (já removida?)');
+    const [t] = await sql`select status, decidido_em from operacoes.va_tratativas where canal = ${f.canal} and loja = ${f.loja} and pedido = ${f.pedido} and sku = ${f.sku}`;
+    if (t && (t.status !== 'aguardando' || t.decidido_em)) throw new Erro(409, 'O Comercial já decidiu este pedido: volte a etapa no quadro antes de cancelar o lançamento.');
+    await sql.begin(async (tx: any) => {
+      await tx`update operacoes.va_faltas set removido_por = ${eu.login}, removido_em = now() where id = ${f.id}`;
+      if (t) await tx`delete from operacoes.va_tratativas where canal = ${f.canal} and loja = ${f.loja} and pedido = ${f.pedido} and sku = ${f.sku} and status = 'aguardando' and decidido_em is null`;
+    });
+    await auditar(eu.login, 'vendas_abertas.falta.remover', `${f.loja}:${f.pedido}:${f.sku}`, null, null); return { ok: true };
   }
   const canal = String(b.canal || 'meli'), loja = canal === 'meli' ? String(b.loja || '').toUpperCase() : 'DIGOS';
   const pedido = String(b.pedido || '').trim().slice(0, 30), sku = String(b.sku || '').trim().toUpperCase().slice(0, 80), qtd = Number(b.qtd) || 1;
   if (!CANAIS_VA.includes(canal) || !LOJAS_VA.includes(loja)) throw new Erro(400, 'Plataforma ou loja inválida');
   if (!pedido || !sku || qtd <= 0 || qtd > 999) throw new Erro(400, 'Informe o n.º do pedido, o SKU e a quantidade');
-  const [r] = await sql`insert into operacoes.va_faltas (canal, loja, pedido, sku, qtd, obs, por) values (${canal}, ${loja}, ${pedido}, ${sku}, ${qtd}, ${String(b.obs || '').trim().slice(0, 300) || null}, ${eu.login})
-    on conflict (canal, loja, pedido, sku) where removido_em is null do update set qtd = excluded.qtd, obs = excluded.obs, por = excluded.por, em = now()
-    returning id, canal, loja, pedido, sku, qtd::float as qtd, obs, por, em`;
+  const trS = String(b.troca_sku || '').trim().toUpperCase().slice(0, 80) || null, trE = trS ? String(b.troca_end || '').trim().slice(0, 120) || null : null;
+  if (trS === sku) throw new Erro(400, 'A troca sugerida é o próprio SKU que faltou');
+  const [r] = await sql`insert into operacoes.va_faltas (canal, loja, pedido, sku, qtd, obs, por, troca_sku, troca_end) values (${canal}, ${loja}, ${pedido}, ${sku}, ${qtd}, ${String(b.obs || '').trim().slice(0, 300) || null}, ${eu.login}, ${trS}, ${trE})
+    on conflict (canal, loja, pedido, sku) where removido_em is null do update set qtd = excluded.qtd, obs = excluded.obs, por = excluded.por, em = now(), troca_sku = excluded.troca_sku, troca_end = excluded.troca_end
+    returning id, canal, loja, pedido, sku, qtd::float as qtd, obs, por, em, troca_sku, troca_end`;
   await sql`insert into operacoes.va_tratativas (canal, loja, pedido, sku, qtd, status, obs, validado_por, validado_em)
     values (${canal}, ${loja}, ${pedido}, ${sku}, ${qtd}, 'aguardando', ${'Falta física lançada' + (r.obs ? `: ${r.obs}` : '')}, ${eu.login}, now())
     on conflict (canal, loja, pedido, sku) do nothing`;
@@ -6609,6 +6617,11 @@ Deno.serve(async (req) => {
     if (rota === '/vendas-abertas/skus' && req.method === 'GET') {
       await usuarioDaRequisicao(req, 'vendas_abertas', 'editar');
       return json(await skusVA(url.searchParams.get('loja'), url.searchParams.get('q')));
+    }
+    if (rota === '/vendas-abertas/sugestoes' && req.method === 'GET') {   // 23/12: opções de troca de um SKU (lançar falta física)
+      await usuarioDaRequisicao(req, 'vendas_abertas', 'editar');
+      const sku = String(url.searchParams.get('sku') || '').trim().toUpperCase().slice(0, 80); if (!sku) throw new Erro(400, 'Informe o SKU');
+      return json({ sugestao: (await sugestoesVA([sku]))[sku] || null });
     }
     if (rota === '/vendas-abertas/falta' && req.method === 'POST') {
       const eu = await usuarioDaRequisicao(req, 'vendas_abertas', 'editar');
