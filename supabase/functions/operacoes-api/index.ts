@@ -139,7 +139,7 @@ const TELAS: Record<string, { nome: string; grupo: string; niveis: string[] }> =
   ponto:         { nome: 'Apontamentos de ponto', grupo: 'Gestão do time', niveis: ['ver', 'editar', 'gerir'] },
   alocacao:      { nome: 'Alocação do time', grupo: 'Gestão do time', niveis: ['ver', 'editar'] },
   mkt:           { nome: 'Marketing (Solicitações)', grupo: 'Marketing', niveis: ['ver', 'editar', 'gerir'] },
-  vendas_trat:   { nome: 'Vendas sem estoque · decisão do Comercial', grupo: 'Comercial', niveis: ['ver', 'editar'] },   // editar: decide cancelar/trocar e confirma o cancelamento
+  vendas_trat:   { nome: 'Vendas sem estoque · decisão do Comercial', grupo: 'Comercial', niveis: ['ver', 'editar', 'gerir'] },   // gerir: APROVA trocar/cancelar (23/12: só quem for escolhido, ex.: Ana); editar: confirma o cancelamento na plataforma e zera
   vendas_abertas: { nome: 'Vendas a enviar (marketplaces)', grupo: 'Logística · Ferramentas', niveis: ['ver', 'editar'] },   // editar: sobe o relatório de vendas
   pesq_ean:      { nome: 'Pesquisa EAN', grupo: 'Logística · Ferramentas', niveis: ['ver', 'editar'] },   // ver: bipar e consultar · editar: subir o cadastro de produtos
   transf:        { nome: 'Gestão - Transferências', grupo: 'Logística · Ferramentas', niveis: ['ver', 'editar', 'gerir'] },   // editar: lança e avança etapas · gerir: cancela e volta etapa
@@ -2612,7 +2612,7 @@ async function tratativaVA(eu: Usuario, b: any) {
   const acao = String(b.acao || ''), canal = String(b.canal || 'meli'), loja = String(b.loja || '').toUpperCase();
   const pedido = String(b.pedido || '').trim().slice(0, 30), sku = String(b.sku || '').trim().toUpperCase().slice(0, 80);
   if (!LOJAS_VA.includes(loja) || !CANAIS_VA.includes(canal) || !pedido || !sku) throw new Erro(400, 'Pedido inválido');
-  const com = pode(eu, 'vendas_trat', 'editar'), log = pode(eu, 'vendas_abertas', 'editar');
+  const com = pode(eu, 'vendas_trat', 'editar'), aprova = pode(eu, 'vendas_trat', 'gerir'), log = pode(eu, 'vendas_abertas', 'editar');
   const txt = (v: unknown, n: number) => { const x = String(v ?? '').trim(); return x ? x.slice(0, n) : null; };
   return await sql.begin(async (tx: any) => {
     const [a] = await tx`select * from operacoes.va_tratativas where canal = ${canal} and loja = ${loja} and pedido = ${pedido} and sku = ${sku} for update`;
@@ -2633,7 +2633,7 @@ async function tratativaVA(eu: Usuario, b: any) {
             values (${canal}, ${loja}, ${pedido}, ${sku}, ${foto.pacote}, ${foto.qtd}, ${foto.forma}, ${foto.coleta}, ${novo}, ${res}, ${txt(b.obs, 500)}, ${eu.login}, now(),
               ${res ? eu.login : null}, ${res ? tx`now()` : null}) returning *`;
     } else if (acao === 'cancelar' || acao === 'trocar') {
-      exige(com, 'Só o Comercial (Vendas sem estoque · editar) decide'); etapa('aguardando');
+      exige(aprova, 'Só quem aprova trocas e cancelamentos decide (Vendas sem estoque · gerir)'); etapa('aguardando');
       const troca = acao === 'trocar' ? txt(b.sku_troca, 80)?.toUpperCase() : null; if (acao === 'trocar' && !troca) throw new Erro(400, 'Escolha a opção de troca');
       const novo = acao === 'cancelar' ? 'cancelar' : 'separar', zerar = b.zerar === true;
       [r] = a ? await tx`update operacoes.va_tratativas set status = ${novo}, zerar = ${zerar}, resultado = null, sku_troca = ${troca}, endereco = ${txt(b.endereco, 120)}, obs = ${txt(b.obs, 500)},
@@ -2748,7 +2748,9 @@ async function carteiraVA(loja: string, hoje: string) {
   const [c] = await sql`select max(gerado_em) as gerado_em, count(*)::int as cargas from operacoes.va_cargas where loja = ${loja}`;
   // 22/12: a tela mostra de onde vem (cada plataforma subida em Vendas a enviar) e o que ficou para depois da janela
   const CG = await sql`select canal, gerado_em, itens, unidades::float as unidades from operacoes.va_cargas where loja = ${loja} order by canal` as any[];
-  const T = (await itensAbertosVA([loja])).filter((i) => !i.separado_em);
+  // 23/12: pedido cancelado ou trocado no quadro não vai mais sair com este SKU: fora da carteira ("par encontrado" continua)
+  const FT = new Set((await sql`select canal, pedido, sku from operacoes.va_tratativas where loja = ${loja} and status = 'concluido' and resultado in ('cancelado', 'trocado')` as any[]).map((x) => `${x.canal}|${x.pedido}|${x.sku}`));
+  const T = (await itensAbertosVA([loja])).filter((i) => !i.separado_em && !FT.has(`${i.canal || 'meli'}|${i.pedido}|${i.sku}`));
   const I = T.filter((i) => !i.coleta_dia || i.coleta_dia <= ate), depois = T.filter((i) => i.coleta_dia && i.coleta_dia > ate);
   const porCanal: Record<string, number> = {}; for (const i of I) porCanal[i.canal || 'meli'] = (porCanal[i.canal || 'meli'] || 0) + i.qtd;
   const m = new Map<string, { sku: string; pares: number; produto: null; cor: null; tamanho: null }>();
@@ -3017,7 +3019,8 @@ async function calcularRS(loja: string, diasQ: number | null, baseQ: string | nu
   const pedida = ['api', 'seenc', 'mix', 'sep', 'sepva'].includes(String(baseQ)) ? String(baseQ) : salvaRS;
   const base = pedida === 'seenc' ? (meses.length ? 'seenc' : 'api') : pedida === 'api' ? 'api' : pedida === 'sep' ? 'sep' : pedida === 'sepva' ? 'sepva' : 'mix';
   // vendas a enviar ainda não separadas (todas as plataformas subidas em Vendas a enviar): somam na curva quando a base é sepva
-  const VA = base === 'sepva' ? (await itensAbertosVA([loja])).filter((i: any) => !i.separado_em) : [];
+  const FTva = base === 'sepva' ? new Set((await sql`select canal, pedido, sku from operacoes.va_tratativas where loja = ${loja} and status = 'concluido' and resultado in ('cancelado', 'trocado')` as any[]).map((x) => `${x.canal}|${x.pedido}|${x.sku}`)) : new Set();
+  const VA = base === 'sepva' ? (await itensAbertosVA([loja])).filter((i: any) => !i.separado_em && !FTva.has(`${i.canal || 'meli'}|${i.pedido}|${i.sku}`)) : [];
   const somaVA = (vendas: Map<string, any>) => { for (const i of VA) { const v = vendas.get(i.sku) || { pares: 0, pedidos: 0, produto: null, cor: null, tamanho: null };
     v.pares += Number(i.qtd) || 0; v.pedidos += 1; vendas.set(i.sku, v); } };
   const [apiIni] = await sql`select min(data_venda)::text as d from operacoes.is_itens where cnpj_id = ${loja}`;
