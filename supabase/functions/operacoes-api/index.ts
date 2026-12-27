@@ -3603,6 +3603,9 @@ async function visaoEST(lojaQ: unknown) {
     // prédios ativos no cadastro (base do % de inventário das lojas com cadastro)
     predios_cad: CAD.map((c) => `${c.loja}|${c.predio}`),
     predios_inativos: CADI.map((c) => `${c.loja}|${c.predio}`),
+    // 27/12: última vez que o robô trouxe os inventários do Seenc (Ações de usuários › Inventários), por loja
+    inv_seenc: await sql`select distinct on (cnpj_id) cnpj_id as loja, coalesce(concluido_em, criado_em) as em, periodo_fim::text as ate, linhas_arquivo as linhas
+      from operacoes.seenc_cargas where tipo = 'inventario' and status = 'ok' and cnpj_id = any(${lojas}::text[]) order by cnpj_id, id desc`,
     inventarios: Object.fromEntries((I as any[]).map((i) => [i.pos, { em: i.em, por: i.inventariado_por || i.feito_por }])) };
 }
 async function buscaEST(lojaQ: unknown, qRaw: unknown) {
