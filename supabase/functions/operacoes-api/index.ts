@@ -3501,8 +3501,9 @@ async function nomesEST(skus: string[]) {
   return new Map((N as any[]).map((n) => [n.sku, n.produto]));
 }
 // ---------- endereços cadastrados no Seenc (22/12) ----------
-// Armazém de cada loja: a Digos usa o "Galpão" (AR2); Cacal e D'Rosa o "Padrão" (AR1). Vai mudar junto com o Seenc: ajustar aqui.
-const ARMAZEM_END: Record<string, string> = { DIGOS: '2', CACAL: '1', DROSA: '1' };
+// Armazém de cada loja (número do AR dos endereços). 27/12: o "Galpão" da Digos virou "Padrão" no Seenc; o código do armazém (AR2)
+// deve continuar, mas aceita AR1 também caso o Seenc tenha juntado. Cacal e D'Rosa: Padrão (AR1).
+const ARMAZEM_END: Record<string, string[]> = { DIGOS: ['2', '1'], CACAL: ['1'], DROSA: ['1'] };
 async function gravarEnderecosCad(eu: Usuario, b: any) {
   const loja = String(b.cnpj_id || b.loja || '').toUpperCase(); if (!['DIGOS', 'CACAL', 'DROSA'].includes(loja)) throw new Erro(400, 'Loja inválida');
   const L = Array.isArray(b.linhas) ? b.linhas : []; if (L.length > 20000) throw new Erro(400, 'No máximo 20.000 endereços por loja');
@@ -3517,8 +3518,8 @@ async function gravarEnderecosCad(eu: Usuario, b: any) {
   }
   const R = [...M.values()]; if (R.length < 20) throw new Erro(400, `O arquivo veio com só ${R.length} endereço(s) válido(s) (AR…-BL…): é a exportação de Endereços de estoque do Seenc?`);
   // o arquivo é do armazém certo desta loja? (os endereços começam com AR + número do armazém)
-  const esp = ARMAZEM_END[loja], noArm = R.filter((r) => String(r.endereco).startsWith(`AR${esp}-`)).length;
-  if (esp && noArm < R.length * 0.9) throw new Erro(400, `Os endereços não são do armazém esperado da ${loja} (AR${esp}${loja === 'DIGOS' ? ', Galpão' : ', Padrão'}): ${R.length - noArm} de ${R.length} são de outro. Nada foi substituído.`);
+  const esp = ARMAZEM_END[loja] || [], noArm = R.filter((r) => esp.some((a) => String(r.endereco).startsWith(`AR${a}-`))).length;
+  if (esp.length && noArm < R.length * 0.9) throw new Erro(400, `Os endereços não são do armazém esperado da ${loja} (AR${esp.join(' ou AR')}): ${R.length - noArm} de ${R.length} são de outro. Nada foi substituído.`);
   const ativos = R.filter((r) => r.ativo).length;
   const [ant] = await sql`select ativos from operacoes.est_enderecos_cargas where cnpj_id = ${loja} order by id desc limit 1`;
   if (ant?.ativos && ativos < ant.ativos * 0.5 && !b.forcar) throw new Erro(409, `O arquivo tem ${ativos} endereço(s) ativo(s), menos da metade da carga anterior (${ant.ativos}). Nada foi substituído: confira o arquivo.`);
