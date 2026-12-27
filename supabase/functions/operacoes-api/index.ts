@@ -3557,6 +3557,10 @@ async function visaoEST(lojaQ: unknown) {
   const comCad = new Set(CG.map((c) => c.loja));
   const CAD = comCad.size ? await sql`select distinct cnpj_id as loja, predio from operacoes.est_enderecos_cad where ativo and cnpj_id = any(${[...comCad]}::text[])` as any[] : [];
   for (const c of CAD) { const k = `${c.loja}|${c.predio}`; if (predComEst.has(k) || ja.has(k)) continue; ja.add(k); vazios.push({ loja: c.loja, pos: c.predio, pares: 0, skus: 0, negativos: 0, vazio: true, cad: true }); }
+  // 27/12: prédios INATIVOS no cadastro do Seenc (todos os endereços do prédio com Status inativo): aparecem, mas ficam fora do % de inventário
+  const CADI = comCad.size ? await sql`select cnpj_id as loja, predio from operacoes.est_enderecos_cad where cnpj_id = any(${[...comCad]}::text[])
+      group by 1, 2 having bool_and(not ativo)` as any[] : [];
+  for (const c of CADI) { const k = `${c.loja}|${c.predio}`; if (predComEst.has(k) || ja.has(k)) continue; ja.add(k); vazios.push({ loja: c.loja, pos: c.predio, pares: 0, skus: 0, negativos: 0, vazio: true, cad: true, inativo: true }); }
   const LAY = await sql`select bloco, cnpj_id, desenho from operacoes.est_layouts`;
   for (const l of LAY as any[]) {
     const num = numBlocoEST(l.bloco), c = arDoBloco[num] || {}, ar = Object.keys(c).sort((x, y) => c[y] - c[x])[0] || 'AR2';
@@ -3583,6 +3587,7 @@ async function visaoEST(lojaQ: unknown) {
       predios: new Set(CAD.filter((x) => x.loja === c.loja).map((x) => x.predio)).size })),
     // prédios ativos no cadastro (base do % de inventário das lojas com cadastro)
     predios_cad: CAD.map((c) => `${c.loja}|${c.predio}`),
+    predios_inativos: CADI.map((c) => `${c.loja}|${c.predio}`),
     inventarios: Object.fromEntries((I as any[]).map((i) => [i.pos, { em: i.em, por: i.inventariado_por || i.feito_por }])) };
 }
 async function buscaEST(lojaQ: unknown, qRaw: unknown) {
@@ -4287,15 +4292,17 @@ async function avaliacaoEST(q: URLSearchParams) {
             from operacoes.vw_seenc_separacao where cnpj_id = any(${lojas}::text[]) and sku is not null group by 1),
       a as (select upper(sku) as sku, coalesce(sum(qtd) filter (where dia between ${de}::date and ${ate}::date), 0)::float8 as entradas, max(dia) as ult_entrada, min(dia) as pri_entrada
             from operacoes.seenc_acoes where tipo = 'alocacao' and cnpj_id = any(${lojas}::text[]) and sku is not null group by 1),
-      n as (select distinct on (upper(sku)) upper(sku) as sku, produto from operacoes.seenc_acoes where cnpj_id = any(${lojas}::text[]) and produto is not null and dia >= ${addDias(de, -60)}::date order by upper(sku), dia desc)
+      n as (select distinct on (upper(sku)) upper(sku) as sku, produto from operacoes.seenc_acoes where cnpj_id = any(${lojas}::text[]) and produto is not null and dia >= ${addDias(de, -60)}::date order by upper(sku), dia desc),
+      -- 27/12: último inventário do item no Seenc (contagem de inventário com o SKU, qualquer data)
+      i as (select upper(sku) as sku, max(dia) as ult_inv from operacoes.seenc_acoes where tipo = 'inventario' and cnpj_id = any(${lojas}::text[]) and sku is not null group by 1)
     select k.sku, coalesce(e.produto, n.produto) as produto, coalesce(e.saldo, 0) as saldo, coalesce(a.entradas, 0) as entradas, coalesce(s.vendas, 0) as vendas, coalesce(s.full_, 0) as full_,
-      s.ult_venda::text as ult_venda, s.ult_full::text as ult_full, a.ult_entrada::text as ult_entrada, a.pri_entrada::text as pri_entrada
+      s.ult_venda::text as ult_venda, s.ult_full::text as ult_full, a.ult_entrada::text as ult_entrada, a.pri_entrada::text as pri_entrada, i.ult_inv::text as ult_inv
     from (select sku from e union select sku from s where vendas + full_ > 0 union select sku from a where entradas > 0) k
-    left join e using (sku) left join s using (sku) left join a using (sku) left join n using (sku)
+    left join e using (sku) left join s using (sku) left join a using (sku) left join n using (sku) left join i using (sku)
     where coalesce(e.saldo, 0) <> 0 or coalesce(s.vendas, 0) + coalesce(s.full_, 0) > 0 or coalesce(a.entradas, 0) > 0`;
   const [ini] = await sql`select min(dia)::text as d from operacoes.seenc_acoes where tipo = 'separacao' and cnpj_id = any(${lojas}::text[])`;
   return { de, ate, hoje: h, lojas, estoque: S.map((x) => ({ loja: x.cnpj_id, em: x.em })), dados_desde: ini?.d || null,
-    skus: (R as any[]).map((r) => [r.sku, paiSkuEST(r.sku), r.produto || '', r.saldo, r.entradas, r.vendas, r.full_, r.ult_venda, r.ult_full, r.ult_entrada, r.pri_entrada]) };
+    skus: (R as any[]).map((r) => [r.sku, paiSkuEST(r.sku), r.produto || '', r.saldo, r.entradas, r.vendas, r.full_, r.ult_venda, r.ult_full, r.ult_entrada, r.pri_entrada, r.ult_inv]) };
 }
 async function avaliacaoPaiEST(q: URLSearchParams) {
   const lojas = lojasEST(q.get('loja')), h = hojeBRT(), pai = String(q.get('pai') || '').trim().toUpperCase().slice(0, 60);
