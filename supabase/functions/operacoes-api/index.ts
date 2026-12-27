@@ -2931,7 +2931,7 @@ function bloqueiosRS(txt: string | null) {
 }
 const ANDAR_CURVA_RS: Record<string, number[]> = { A: [2, 1, 3], B: [1, 2, 3], C: [3, 2, 1] };   // andar preferido de cada curva (o 2 é o da altura do peito)
 const posRS = (path: string) => { const g = (re: RegExp) => { const m = path.match(re); return m ? Number(m[1]) : null; };
-  return { rua: g(/(?:^|-)(?:RUA|R)(\d+)(?=-|$)/), predio: g(/(?:^|-)P(\d+)(?=-|$)/), andar: g(/(?:^|-)A(\d+)(?=-|$)/) }; };
+  return { rua: g(/(?:^|-)(?:RUA|R)(\d+)(?=-|$)/), predio: g(/(?:^|-)P(\d+)(?=-|$)/), andar: g(/(?:^|-)AP?(\d+)(?=-|$)/) }; };
 // A conta do dia para uma loja. dias (opcional) sobrepõe os dias da curva só nesta consulta.
 // Vendas de uma janela de N dias (até ontem) juntando as duas fontes SEM duplicar:
 // dias a partir do 1º dia com pedidos na API → API; dias antes disso → relatório mensal do Seenc, proporcional aos dias do mês dentro da janela.
@@ -3511,7 +3511,7 @@ async function gravarEnderecosCad(eu: Usuario, b: any) {
   const M = new Map<string, any>();
   for (const l of L) {
     const end = String(l.endereco || '').trim().toUpperCase().replace(/\s+/g, ''); if (!/^AR\d+-BL\d+-/.test(end)) continue;
-    M.set(end, { cnpj_id: loja, endereco: end.slice(0, 60), predio: end.replace(/-A\d+$/, '').slice(0, 60), tipo: tx(l.tipo), armazem: tx(l.armazem, 10) || (end.match(/^AR(\d+)/) || [])[1] || null,
+    M.set(end, { cnpj_id: loja, endereco: end.slice(0, 60), predio: end.replace(/-AP?\d+$/, '').slice(0, 60), tipo: tx(l.tipo), armazem: tx(l.armazem, 10) || (end.match(/^AR(\d+)/) || [])[1] || null,
       ativo: !/inativ/i.test(String(l.status || 'Ativo')), bloco: tx(l.bloco, 10), rua: tx(l.rua, 10), num_predio: tx(l.predio, 10), andar: tx(l.andar, 10), apto: tx(l.apto, 10),
       permite_sep: tx(l.permite_sep), skus: Number.isFinite(+l.skus) && String(l.skus ?? '') !== '' ? Math.round(+l.skus) : null,
       unidades: Number.isFinite(+l.unidades) && String(l.unidades ?? '') !== '' ? +l.unidades : null });
@@ -3532,43 +3532,57 @@ async function gravarEnderecosCad(eu: Usuario, b: any) {
   await auditar(eu.login, 'estoque.enderecos', loja, null, { linhas: R.length, ativos, arquivo: tx(b.arquivo, 150) });
   return { ok: true, loja, linhas: R.length, ativos, predios: new Set(R.filter((r) => r.ativo).map((r) => r.predio)).size };
 }
+// 27/12: o Seenc mudou o formato dos endereços (Digos AR2 → AR1; apartamento "-A1" → "-AP1"). A Gestão - Estoque passa a comparar
+// tudo pela forma canônica: sem o armazém (AR…) e com o apartamento como "-AP<n>" (o formato novo do Seenc). Assim estoque novo,
+// cadastro, croqui e as fichas de inventário antigas (com AR2, AR1 ou sem AR; "-A1") se encontram no mesmo prédio/andar.
+const canonEST = (p: unknown) => String(p ?? '').toUpperCase().trim().replace(/^AR\d+-/, '').replace(/-A(\d+)$/, '-AP$1');
+const predioCanonEST = (p: unknown) => canonEST(p).replace(/-AP\d+$/, '');
+const dedupPredEST = (L: any[]) => { const M = new Map<string, any>();
+  for (const c of L) { const pr = predioCanonEST(c.endereco); M.set(`${c.loja}|${pr}`, { loja: c.loja, predio: pr }); } return [...M.values()]; };
 async function visaoEST(lojaQ: unknown) {
   const lojas = lojasEST(lojaQ), S = await syncsEST(lojas), ids = S.map((x) => Number(x.id));
-  const E = ids.length ? await sql`select s.cnpj_id as loja, e.path_endereco as pos, sum(e.estq_fisico)::float as pares, count(distinct e.sku)::int as skus,
+  const E0 = ids.length ? await sql`select s.cnpj_id as loja, e.path_endereco as pos, sum(e.estq_fisico)::float as pares, count(distinct e.sku)::int as skus,
       count(*) filter (where e.estq_fisico < 0)::int as negativos
     from operacoes.rs_estoque e join operacoes.rs_sync s on s.id = e.sync_id where e.sync_id = any(${ids}::bigint[]) group by 1, 2 having sum(e.estq_fisico) <> 0 or count(*) filter (where e.estq_fisico < 0) > 0` : [];
+  const EM = new Map<string, any>();
+  for (const e of E0 as any[]) { const pos = canonEST(e.pos), k = `${e.loja}|${pos}`, x = EM.get(k);
+    if (x) { x.pares += e.pares; x.skus += e.skus; x.negativos += e.negativos; } else EM.set(k, { ...e, pos }); }
+  const E = [...EM.values()];
   const T = ids.length ? await sql`select s.cnpj_id as loja, count(distinct e.sku) filter (where e.estq_fisico > 0)::int as skus, sum(e.estq_fisico) filter (where e.estq_fisico > 0)::float as pares
     from operacoes.rs_estoque e join operacoes.rs_sync s on s.id = e.sync_id where e.sync_id = any(${ids}::bigint[]) group by 1` : [];
   const A = await sql`select distinct on (s.cnpj_id) s.cnpj_id as loja, s.origem, s.status, s.inicio, s.atualizado_em, s.linhas, s.total, s.erro,
       (select json_build_object('erro', x.erro, 'em', x.inicio) from operacoes.rs_sync x where x.cnpj_id = s.cnpj_id and x.status = 'erro' and x.inicio > now() - interval '2 days'
         order by x.id desc limit 1) as erro_api
     from operacoes.rs_sync s where s.cnpj_id = any(${lojas}::text[]) order by s.cnpj_id, s.id desc`;
-  const I = await sql`select distinct on (path_endereco) path_endereco as pos, lojas, inventariado_por, coalesce(data_inv, (feito_em at time zone 'America/Sao_Paulo')::date)::text as em, feito_por from operacoes.est_inventarios
+  const I0 = await sql`select distinct on (path_endereco) path_endereco as pos, lojas, inventariado_por, coalesce(data_inv, (feito_em at time zone 'America/Sao_Paulo')::date)::text as em, feito_por from operacoes.est_inventarios
     order by path_endereco, coalesce(data_inv, (feito_em at time zone 'America/Sao_Paulo')::date) desc, feito_em desc`;
+  const IM = new Map<string, any>(); for (const i of I0 as any[]) { const pos = canonEST(i.pos), x = IM.get(pos); if (!x || i.em > x.em) IM.set(pos, { ...i, pos }); }
+  const I = [...IM.values()];
   // prédios vazios também aparecem (o inventário no Seenc zera o prédio e ele sumia da lista, sem dar para registrar):
   // todos os prédios do croqui do bloco (Layout do galpão) e os endereços que já tiveram inventário, com 0 pares
-  const predio = (p: string) => p.replace(/-A\d+$/, '');
+  const predio = (p: string) => p.replace(/-AP?\d+$/, '');
   const comEst = new Set((E as any[]).map((e) => e.pos)), predComEst = new Set((E as any[]).map((e) => `${e.loja}|${predio(e.pos)}`));
   const arDoBloco: Record<string, Record<string, number>> = {};
-  for (const e of E as any[]) { const m = String(e.pos).match(/^(AR\d+)-BL(\d+)-/); if (m) { const c = (arDoBloco[m[2]] ||= {}); c[m[1]] = (c[m[1]] || 0) + 1; } }
+  // (posições canônicas: sem AR)
   const vazios: any[] = [], ja = new Set<string>(), donoDe = await donosEST();
   // 22/12: loja com endereços cadastrados (Seenc) usa o cadastro: todos os prédios ATIVOS aparecem, com ou sem saldo.
   // Loja sem cadastro carregado continua com o croqui do Layout do galpão.
   const CG = await sql`select distinct on (cnpj_id) cnpj_id as loja, em, por, arquivo, linhas, ativos from operacoes.est_enderecos_cargas where cnpj_id = any(${lojas}::text[]) order by cnpj_id, id desc` as any[];
   const comCad = new Set(CG.map((c) => c.loja));
-  const CAD = comCad.size ? await sql`select distinct cnpj_id as loja, predio from operacoes.est_enderecos_cad where ativo and cnpj_id = any(${[...comCad]}::text[])` as any[] : [];
+  const CAD = comCad.size ? dedupPredEST(await sql`select distinct cnpj_id as loja, endereco from operacoes.est_enderecos_cad where ativo and cnpj_id = any(${[...comCad]}::text[])` as any[]) : [];
   for (const c of CAD) { const k = `${c.loja}|${c.predio}`; if (predComEst.has(k) || ja.has(k)) continue; ja.add(k); vazios.push({ loja: c.loja, pos: c.predio, pares: 0, skus: 0, negativos: 0, vazio: true, cad: true }); }
   // 27/12: prédios INATIVOS no cadastro do Seenc (todos os endereços do prédio com Status inativo): aparecem, mas ficam fora do % de inventário
-  const CADI = comCad.size ? await sql`select cnpj_id as loja, predio from operacoes.est_enderecos_cad where cnpj_id = any(${[...comCad]}::text[])
-      group by 1, 2 having bool_and(not ativo)` as any[] : [];
+  const CADI0 = comCad.size ? await sql`select cnpj_id as loja, endereco, ativo from operacoes.est_enderecos_cad where cnpj_id = any(${[...comCad]}::text[])` as any[] : [];
+  const atv = new Set(CADI0.filter((c) => c.ativo).map((c) => `${c.loja}|${predio(canonEST(c.endereco))}`));
+  const CADI = dedupPredEST(CADI0.filter((c) => !c.ativo)).filter((c) => !atv.has(`${c.loja}|${c.predio}`));
   for (const c of CADI) { const k = `${c.loja}|${c.predio}`; if (predComEst.has(k) || ja.has(k)) continue; ja.add(k); vazios.push({ loja: c.loja, pos: c.predio, pares: 0, skus: 0, negativos: 0, vazio: true, cad: true, inativo: true }); }
   const LAY = await sql`select bloco, cnpj_id, desenho from operacoes.est_layouts`;
   for (const l of LAY as any[]) {
-    const num = numBlocoEST(l.bloco), c = arDoBloco[num] || {}, ar = Object.keys(c).sort((x, y) => c[y] - c[x])[0] || 'AR2';
+    const num = numBlocoEST(l.bloco);
     for (const p of (l.desenho?.posicoes || []) as any[]) {
       if (p?.rua == null || p?.predio == null) continue;
       const loja = p.loja || l.cnpj_id; if (!lojas.includes(loja) || comCad.has(loja)) continue;   // bloco dividido entre lojas: cada prédio diz de quem é
-      const pos = `${ar}-BL${num}-RUA${p.rua}-P${p.predio}`;
+      const pos = `BL${num}-RUA${p.rua}-P${p.predio}`;
       if (predComEst.has(`${loja}|${pos}`) || ja.has(`${loja}|${pos}`)) continue;
       ja.add(`${loja}|${pos}`); vazios.push({ loja, pos, pares: 0, skus: 0, negativos: 0, vazio: true });
     }
@@ -3607,8 +3621,10 @@ async function buscaEST(lojaQ: unknown, qRaw: unknown) {
 async function itensEST(lojas: string[], posicoes: string[]) {
   const S = await syncsEST(lojas), ids = S.map((x) => Number(x.id)); if (!ids.length || !posicoes.length) return { S, L: [] as any[] };
   const L = await sql`select s.cnpj_id as loja, e.path_endereco as pos, e.sku, max(e.gtin) as gtin, max(e.produto) as produto, sum(e.estq_fisico)::float as q
-    from operacoes.rs_estoque e join operacoes.rs_sync s on s.id = e.sync_id where e.sync_id = any(${ids}::bigint[]) and e.path_endereco = any(${posicoes}::text[])
+    from operacoes.rs_estoque e join operacoes.rs_sync s on s.id = e.sync_id where e.sync_id = any(${ids}::bigint[])
+      and regexp_replace(regexp_replace(upper(e.path_endereco), '^AR\d+-', ''), '-A(\d+)$', '-AP\1') = any(${posicoes.map(canonEST)}::text[])
     group by 1, 2, 3 having sum(e.estq_fisico) <> 0 order by 2, 3`;
+  for (const l of L as any[]) l.pos = canonEST(l.pos);   // 27/12: devolve na forma canônica (a mesma da lista de endereços)
   const nm = await nomesEST([...new Set((L as any[]).filter((l) => !l.produto).map((l) => l.sku))]);
   return { S, L: (L as any[]).map((l) => ({ ...l, produto: l.produto || nm.get(l.sku) || null })) };
 }
@@ -3617,7 +3633,9 @@ const posicoesEST = (v: unknown) => { const P = [...new Set((Array.isArray(v) ? 
 async function enderecosEST(b: any) {
   const lojas = lojasEST(b.loja), P = posicoesEST(b.posicoes), { S, L } = await itensEST(lojas, P);
   const H = await sql`select id, path_endereco as pos, data_inv::text as data_inv, inventariado_por, feito_em, feito_por, pares::float as pares, skus, obs from (
-      select *, row_number() over (partition by path_endereco order by feito_em desc) as rn from operacoes.est_inventarios where path_endereco = any(${P}::text[])) t where rn <= 5 order by pos, feito_em desc`;
+      select *, row_number() over (partition by regexp_replace(regexp_replace(upper(path_endereco), '^AR\d+-', ''), '-A(\d+)$', '-AP\1') order by feito_em desc) as rn from operacoes.est_inventarios
+        where regexp_replace(regexp_replace(upper(path_endereco), '^AR\d+-', ''), '-A(\d+)$', '-AP\1') = any(${P.map(canonEST)}::text[])) t where rn <= 5 order by pos, feito_em desc`;
+  for (const h of H as any[]) h.pos = canonEST(h.pos);
   return { estoques: S.map((x) => ({ loja: x.cnpj_id, em: x.em, origem: x.origem })), linhas: L, historico: (H as any[]).map((h) => ({ ...h, id: Number(h.id) })) };
 }
 // lista dos inventários registrados (sem a foto dos itens). Cada impressão grava um "lote" (mesmo feito_em e feito_por).
@@ -4040,7 +4058,7 @@ const nomeCmpEST = (t: unknown) => semAcentoIS(t).replace(/[^a-z ]/g, ' ').split
 const mesmaPessoaEST = (a: unknown, b: unknown) => { const x = nomeCmpEST(a), y = nomeCmpEST(b); if (!x.length || !y.length || x[0] !== y[0]) return false;
   return x.length === 1 || y.length === 1 || x.slice(1).some((t) => y.slice(1).includes(t)); };
 const partesEndEST = (p: unknown) => { const u = String(p || '').toUpperCase(), n = (rx: RegExp) => { const m = u.match(rx); return m ? Number(m[1]) : null; };
-  return { bl:n(/(?:^|-)BL(\d+)(?:-|$)/), rua:n(/(?:^|-)RUA(\d+)(?:-|$)/), pr:n(/(?:^|-)P(\d+)(?:-|$)/), an:n(/(?:^|-)A(\d+)(?:-|$)/) }; };
+  return { bl:n(/(?:^|-)BL(\d+)(?:-|$)/), rua:n(/(?:^|-)RUA(\d+)(?:-|$)/), pr:n(/(?:^|-)P(\d+)(?:-|$)/), an:n(/(?:^|-)AP?(\d+)(?:-|$)/) }; };
 const difDiasEST = (a: string, b: string) => Math.round((Date.parse(a + 'T12:00:00Z') - Date.parse(b + 'T12:00:00Z')) / 86400000);
 async function conferenciaSeencEST(fichas: any[], de: string, ate: string) {
   const ini = sql`(${de}::date - ${JANELA_INV_SEENC}::int)`, fim = sql`(${ate}::date + ${JANELA_INV_SEENC}::int)`;
@@ -4105,7 +4123,7 @@ async function mapaEST(bloco: unknown, comFull = false) {
   const L = SY.length ? await sql`select path_endereco as pos, sku, max(produto) as produto, sum(estq_fisico)::float as q from operacoes.rs_estoque
     where sync_id = any(${(SY as any[]).map((x) => Number(x.id))}::bigint[]) and path_endereco ~ ${re} group by 1, 2 having sum(estq_fisico) <> 0` : [];
   const nm = await nomesEST([...new Set((L as any[]).filter((l) => !l.produto).map((l) => l.sku))]);
-  for (const l of L as any[]) if (!l.produto) l.produto = nm.get(l.sku) || null;
+  for (const l of L as any[]) { if (!l.produto) l.produto = nm.get(l.sku) || null; l.pos = canonEST(l.pos); }
   // vendas dos SKUs do bloco na janela da curva do Ressuprimento (API + Seenc, sem duplicar), somando as lojas do croqui
   const [cfg] = await sql`select dias_curva from operacoes.rs_config where cnpj_id = ${loja}`;
   const dias = Number(cfg?.dias_curva || 28), skus = new Set((L as any[]).map((l) => l.sku));
@@ -4124,7 +4142,8 @@ async function mapaEST(bloco: unknown, comFull = false) {
     from operacoes.est_inventarios where path_endereco ~ ${re} and lojas && ${lojas}::text[] order by path_endereco, coalesce(data_inv, (feito_em at time zone 'America/Sao_Paulo')::date) desc, feito_em desc`;
   return { hoje, bloco: b, bloco_num: num, lojas, blocos: (LAY as any[]).map((l) => ({ bloco: l.bloco, nome: l.nome })), layout: { ...lay, atualizado_em: lay.atualizado_em },
     estoque: sync ? { em: sync.em, origem: sync.origem } : null, linhas: L, vendas: { dias: mix.dias, de: mix.de, ate: mix.ate, por_sku: vendas, full },
-    bloqueios: B, marcas: Object.fromEntries((M as any[]).map((m) => [m.pai, m.marca])), inventarios: Object.fromEntries((I as any[]).map((i) => [i.pos, { em: i.em, por: i.por }])) };
+    bloqueios: B, marcas: Object.fromEntries((M as any[]).map((m) => [m.pai, m.marca])),
+    inventarios: Object.fromEntries((I as any[]).map((i) => [canonEST(i.pos), i] as const).sort((a, b) => a[1].em < b[1].em ? -1 : 1).map(([k, i]) => [k, { em: i.em, por: i.por }])) };
 }
 async function bloqueioEST(eu: Usuario, b: any) {
   const bloco = chaveBlocoEST(b.bloco), rua = Number(b.rua), motivo = String(b.motivo ?? '').trim().slice(0, 200);
