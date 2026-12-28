@@ -2442,6 +2442,55 @@ async function religarFormasIS() {
 // Serve para (1) achar venda sem saldo físico antes da coleta e (2) carteira do ressuprimento da Digos (o que já foi vendido e não separado).
 const CANAIS_VA = ['meli', 'shopee', 'shein', 'tiktok'], LOJAS_VA = ['DIGOS', 'CACAL', 'DROSA'];
 const JANELA_CARTEIRA_VA = 3;   // ressuprimento: entra na carteira o que tem coleta até hoje + 3 dias (ou sem data)
+// ---- Conferência Extra - Cross (28/12, Douglas): bipar as etiquetas dos pacotes separados contra o relatório "a enviar" da plataforma,
+// por loja e plataforma. Mostra o que falta, o que foi cancelado e o que é de outra loja. Usa os relatórios subidos em Pendências de Envio.
+// Nada do comprador: só envio (código de barras), pedido, SKU, qtd, forma e coleta.
+const RESULTADOS_CX = ['ok', 'cancelado', 'cancelar', 'troca', 'pendencia', 'outra_loja', 'fora', 'futura', 'repetido'];
+async function conferenciaCX(lojaQ: string | null, canalQ: string | null) {
+  const loja = String(lojaQ || '').toUpperCase(), canal = String(canalQ || 'meli');
+  if (!LOJAS_VA.includes(loja) || !CANAIS_VA.includes(canal)) throw new Erro(400, 'Escolha a loja e a plataforma');
+  const cargas = await sql`select distinct on (loja) id, loja, gerado_em, enviado_em, enviado_por, arquivo, cancelados from operacoes.va_cargas
+    where canal = ${canal} order by loja, id desc` as any[];
+  const minha = cargas.find((c) => c.loja === loja) || null, ids = cargas.map((c) => c.id);
+  const itens = ids.length ? await sql`select c.loja, i.envio, i.pedido, i.pacote, i.sku, i.qtd::float as qtd, i.forma, i.situacao, i.coleta_dia::text as coleta_dia
+    from operacoes.va_itens i join operacoes.va_cargas c on c.id = i.carga_id where i.carga_id = any(${ids}::bigint[])` as any[] : [];
+  const bipes = await sql`select id, codigo, envio, pedido, resultado, detalhe, por, em from operacoes.cx_bipes
+    where dia = ${hojeBRT()}::date and loja = ${loja} and canal = ${canal} order by em` as any[];
+  // 28/12: cruza com as tratativas de Pendências de Envio: o Comercial pode ter decidido cancelar e ainda não ter cancelado na plataforma
+  // (o pacote não pode sair), ou trocado o par (conferir o SKU do pacote), ou a falta ainda estar sem decisão.
+  const trat = await sql`select pedido, pacote, sku, status, resultado, sku_troca, decidido_por, decidido_em from operacoes.va_tratativas
+    where loja = ${loja} and canal = ${canal} and (status <> 'concluido' or (concluido_em > now() - interval '15 days' and resultado in ('cancelado', 'trocado')))` as any[];
+  return { loja, canal, hoje: hojeBRT(), tratativas: trat,
+    relatorio: minha ? { gerado_em: minha.gerado_em, enviado_em: minha.enviado_em, enviado_por: minha.enviado_por, arquivo: minha.arquivo } : null,
+    itens: itens.filter((i) => i.loja === loja).map(({ loja: _l, ...i }) => i),
+    cancelados: minha?.cancelados || [],
+    // envio/pedido das outras lojas na mesma plataforma (pacote trocado de loja)
+    outras: [...itens.filter((i) => i.loja !== loja).map((i) => ({ loja: i.loja, envio: i.envio, pedido: i.pedido, pacote: i.pacote })),
+      ...cargas.filter((c) => c.loja !== loja).flatMap((c) => (c.cancelados || []).map((x: any) => ({ loja: c.loja, envio: x.envio, pedido: x.pedido, cancelado: true })))],
+    bipes };
+}
+async function biparCX(eu: Usuario, b: any) {
+  const loja = String(b.loja || '').toUpperCase(), canal = String(b.canal || 'meli'), res = String(b.resultado || '');
+  if (!LOJAS_VA.includes(loja) || !CANAIS_VA.includes(canal) || !RESULTADOS_CX.includes(res)) throw new Erro(400, 'Bipe inválido');
+  const txt = (v: unknown, n: number) => { const x = String(v ?? '').trim(); return x ? x.slice(0, n) : null; };
+  const codigo = txt(b.codigo, 120); if (!codigo) throw new Erro(400, 'Código vazio');
+  const envio = txt(b.envio, 40), pedido = txt(b.pedido, 30);
+  if (res === 'ok' && envio) {
+    const [ja] = await sql`select por, em from operacoes.cx_bipes where dia = ${hojeBRT()}::date and loja = ${loja} and canal = ${canal} and envio = ${envio} and resultado = 'ok'`;
+    if (ja) { const [r] = await sql`insert into operacoes.cx_bipes (loja, canal, codigo, envio, pedido, resultado, detalhe, por) values (${loja}, ${canal}, ${codigo}, ${envio}, ${pedido}, 'repetido', ${`já bipado por ${ja.por}`}, ${eu.login}) returning *`;
+      return { repetido: true, ja, bipe: r }; }
+  }
+  const [r] = await sql`insert into operacoes.cx_bipes (loja, canal, codigo, envio, pedido, resultado, detalhe, por)
+    values (${loja}, ${canal}, ${codigo}, ${envio}, ${pedido}, ${res}, ${txt(b.detalhe, 200)}, ${eu.login}) returning *`;
+  return { bipe: r };
+}
+async function desfazerCX(eu: Usuario, b: any) {
+  const id = Number(b.id); if (!id) throw new Erro(400, 'Bipe inválido');
+  const [r] = await sql`delete from operacoes.cx_bipes where id = ${id} and dia = ${hojeBRT()}::date returning id`;
+  if (!r) throw new Erro(404, 'Bipe não encontrado (só dá para desfazer os de hoje)');
+  await auditar(eu.login, 'cross_conf.desfazer', String(id), null, null);
+  return { ok: true };
+}
 async function subirVendasAbertasVA(eu: Usuario, b: any) {
   const canal = String(b.canal || 'meli'); if (!CANAIS_VA.includes(canal)) throw new Erro(400, 'Canal inválido');
   const loja = String(b.loja || '').toUpperCase(); if (!LOJAS_VA.includes(loja)) throw new Erro(400, 'Loja inválida');
@@ -2451,7 +2500,7 @@ async function subirVendasAbertasVA(eu: Usuario, b: any) {
   const g = b.gerado_em ? new Date(String(b.gerado_em)) : null, gerado = g && !isNaN(+g) ? g.toISOString() : null;
   const txt = (v: unknown, n: number) => { const x = String(v ?? '').trim(); return x ? x.slice(0, n) : null; };
   const data = (v: unknown) => { const d = v ? new Date(String(v)) : null; return d && !isNaN(+d) ? d.toISOString() : null; };
-  const rows = it.map((i: any) => ({ pedido: txt(i.pedido, 30), pacote: txt(i.pacote, 30), venda_em: data(i.venda_em), sku: (txt(i.sku, 80) || '').toUpperCase(),
+  const rows = it.map((i: any) => ({ pedido: txt(i.pedido, 30), pacote: txt(i.pacote, 30), envio: txt(i.envio, 40), venda_em: data(i.venda_em), sku: (txt(i.sku, 80) || '').toUpperCase(),
       qtd: Number(i.qtd) || 0, forma: String(i.forma), situacao: txt(i.situacao, 160), coleta_dia: /^\d{4}-\d{2}-\d{2}$/.test(String(i.coleta_dia || '')) ? String(i.coleta_dia) : null }))
     .filter((r: any) => r.pedido && r.sku && r.qtd > 0 && r.qtd < 1000 && ['coleta', 'flex'].includes(r.forma));
   const resumo = b.resumo && typeof b.resumo === 'object' ? JSON.parse(JSON.stringify(b.resumo).slice(0, 20000)) : null;
@@ -2461,11 +2510,13 @@ async function subirVendasAbertasVA(eu: Usuario, b: any) {
     if (gerado && ult?.gerado_em && +new Date(ult.gerado_em) > +new Date(gerado))
       throw new Erro(409, `Já existe um relatório mais novo desta loja (gerado em ${new Date(+new Date(ult.gerado_em) - 3 * 3600e3).toISOString().slice(0, 16).replace('T', ' ')}). Baixe um novo no Mercado Livre.`);
     const uni = rows.reduce((t: number, x: any) => t + x.qtd, 0);
-    const [c] = await tx`insert into operacoes.va_cargas (canal, loja, gerado_em, enviado_por, arquivo, itens, unidades, resumo)
-      values (${canal}, ${loja}, ${gerado}, ${eu.login}, ${txt(b.arquivo, 200)}, ${rows.length}, ${uni}, ${resumo ? tx.json(resumo) : null}) returning id`;
-    if (rows.length) await tx`insert into operacoes.va_itens (carga_id, pedido, pacote, venda_em, sku, qtd, forma, situacao, coleta_dia)
-      select ${c.id}, x.pedido, x.pacote, x.venda_em, x.sku, x.qtd, x.forma, x.situacao, x.coleta_dia
-      from jsonb_to_recordset(${tx.json(rows)}::jsonb) as x(pedido text, pacote text, venda_em timestamptz, sku text, qtd numeric, forma text, situacao text, coleta_dia date)`;
+    // 28/12: cancelados do relatório (só envio + pedido) para a Conferência Extra avisar quando alguém bipar um pacote cancelado
+    const canc = (Array.isArray(b.cancelados) ? b.cancelados : []).slice(0, 5000).map((x: any) => ({ envio: txt(x?.envio, 40), pedido: txt(x?.pedido, 30) })).filter((x: any) => x.envio || x.pedido);
+    const [c] = await tx`insert into operacoes.va_cargas (canal, loja, gerado_em, enviado_por, arquivo, itens, unidades, resumo, cancelados)
+      values (${canal}, ${loja}, ${gerado}, ${eu.login}, ${txt(b.arquivo, 200)}, ${rows.length}, ${uni}, ${resumo ? tx.json(resumo) : null}, ${canc.length ? tx.json(canc) : null}) returning id`;
+    if (rows.length) await tx`insert into operacoes.va_itens (carga_id, pedido, pacote, envio, venda_em, sku, qtd, forma, situacao, coleta_dia)
+      select ${c.id}, x.pedido, x.pacote, x.envio, x.venda_em, x.sku, x.qtd, x.forma, x.situacao, x.coleta_dia
+      from jsonb_to_recordset(${tx.json(rows)}::jsonb) as x(pedido text, pacote text, envio text, venda_em timestamptz, sku text, qtd numeric, forma text, situacao text, coleta_dia date)`;
     await tx`delete from operacoes.va_cargas where canal = ${canal} and loja = ${loja} and id <> ${c.id}`;
     return { carga_id: Number(c.id), itens: rows.length, unidades: uni, descartados: it.length - rows.length };
   });
@@ -6714,6 +6765,19 @@ Deno.serve(async (req) => {
     if (rota === '/vendas-abertas/upload' && req.method === 'POST') {
       const eu = await usuarioDaRequisicao(req, 'vendas_abertas', 'editar');
       return json(await subirVendasAbertasVA(eu, await req.json().catch(() => ({}))));
+    }
+    // ---- Conferência Extra - Cross (28/12)
+    if (rota === '/cross-conferencia' && req.method === 'GET') {
+      await usuarioDaRequisicao(req, 'vendas_abertas', 'ver');
+      return json(await conferenciaCX(url.searchParams.get('loja'), url.searchParams.get('canal')));
+    }
+    if (rota === '/cross-conferencia/bipe' && req.method === 'POST') {
+      const eu = await usuarioDaRequisicao(req, 'vendas_abertas', 'editar');
+      return json(await biparCX(eu, await req.json().catch(() => ({}))));
+    }
+    if (rota === '/cross-conferencia/desfazer' && req.method === 'POST') {
+      const eu = await usuarioDaRequisicao(req, 'vendas_abertas', 'editar');
+      return json(await desfazerCX(eu, await req.json().catch(() => ({}))));
     }
     if (rota === '/ressuprimento' && req.method === 'GET') {
       await usuarioDaRequisicao(req, 'ressuprimento', 'ver');
