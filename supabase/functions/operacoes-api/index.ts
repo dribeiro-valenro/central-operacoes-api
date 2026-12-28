@@ -2656,7 +2656,8 @@ async function tratativaVA(eu: Usuario, b: any) {
       // 1ª etapa (21/12): a Logística confere a prateleira. Confirmou a falta → fila do Comercial.
       // 28/12 (Douglas): achou o par NÃO encerra: vai para "Separar · Logística" (sem SKU de troca) até transferir, se for o caso, e separar no Seenc.
       // Fecha no "✓ Separado" ou sozinho quando o Seenc separar o SKU original (resultado 'achado').
-      exige(log, 'Só a Logística (Vendas a enviar · editar) valida a falta'); etapa('validar');
+      exige(log, 'Só a Logística (Vendas a enviar · editar) valida a falta');
+      if (acao === 'achou') etapa('validar', 'aguardando'); else etapa('validar');   // 28/12: a Logística pode achar o par mesmo com o pedido já no Comercial
       const novo = acao === 'confirmar' ? 'aguardando' : 'separar';
       [r] = a ? await tx`update operacoes.va_tratativas set status = ${novo}, resultado = null, zerar = case when ${acao} = 'achou' then false else zerar end, sku_troca = case when ${acao} = 'achou' then null else sku_troca end,
             obs = coalesce(${txt(b.obs, 500)}, obs), validado_por = ${eu.login}, validado_em = now(), concluido_por = null, concluido_em = null, atualizado_em = now() where id = ${a.id} returning *`
