@@ -2601,10 +2601,32 @@ async function fecharPeloSeencVA(lojas: string[]) {
       separado_por = 'Seenc', separado_em = m.em, concluido_por = 'Seenc', concluido_em = greatest(m.em, coalesce(t.decidido_em, m.em)), atualizado_em = now(),
       obs = case when m.outro_sku then t.obs else concat_ws(' · ', t.obs, 'Seenc separou o SKU original (o par existia)') end
     from m where t.id = m.id returning t.id` as any[];
-  return sep.length + can.length;
+  // 28/12 (Douglas): baixa pela PLATAFORMA. Trocas às vezes só têm baixa no marketplace (não passam pela separação do Seenc).
+  // O pedido sumiu do último relatório "a enviar" da loja/canal, gerado DEPOIS da decisão → foi enviado (Separar) ou cancelado (Cancelar).
+  // Grava plataforma_em em tudo que já foi decidido (inclusive o que foi concluído à mão: vira a tag "validado no relatório da plataforma").
+  // Proteções: o relatório tem itens; a coleta do pedido já chegou na data do relatório (se subirem só o relatório de hoje, os
+  // pedidos de coleta futura não somem por engano).
+  const plat = await sql`with ult as (select distinct on (loja, canal) id, loja, canal, coalesce(gerado_em, enviado_em) as em, itens
+        from operacoes.va_cargas where loja = any(${lojas}::text[]) order by loja, canal, id desc),
+      m as (select t.id, u.em from operacoes.va_tratativas t join ult u on u.loja = t.loja and u.canal = t.canal and u.itens > 0
+        where t.plataforma_em is null
+          and (t.status in ('cancelar', 'separar') or (t.status = 'concluido' and t.concluido_em > now() - interval '15 days'))
+          and u.em > coalesce(t.decidido_em, t.validado_em, t.criado_em)
+          and (t.coleta_dia is null or t.coleta_dia <= (u.em at time zone 'America/Sao_Paulo')::date)
+          and not exists (select 1 from operacoes.va_itens i where i.carga_id = u.id
+            and (i.pedido in (t.pedido, t.pacote) or i.pacote in (t.pedido, t.pacote))))
+    update operacoes.va_tratativas t set plataforma_em = m.em, atualizado_em = now(),
+      status = 'concluido',
+      resultado = case when t.status = 'concluido' then t.resultado when t.status = 'cancelar' then 'cancelado' when t.sku_troca is null then 'achado' else 'trocado' end,
+      separado_por = case when t.status = 'separar' then 'Plataforma' else t.separado_por end,
+      separado_em = case when t.status = 'separar' then m.em else t.separado_em end,
+      concluido_por = case when t.status = 'concluido' then t.concluido_por else 'Plataforma' end,
+      concluido_em = case when t.status = 'concluido' then t.concluido_em else greatest(m.em, coalesce(t.decidido_em, t.validado_em, m.em)) end
+    from m where t.id = m.id returning t.id, (t.concluido_por = 'Plataforma') as fechou` as any[];
+  return sep.length + can.length + plat.filter((x: any) => x.fechou).length;
 }
 async function tratativasVA(lojas: string[]) {
-  return await sql`select id, canal, loja, pedido, sku, pacote, qtd::float as qtd, forma, coleta_dia::text as coleta_dia, status, zerar, resultado, sku_troca, endereco, obs, validado_por, validado_em,
+  return await sql`select id, canal, loja, pedido, sku, pacote, qtd::float as qtd, forma, coleta_dia::text as coleta_dia, status, zerar, resultado, sku_troca, endereco, obs, validado_por, validado_em, plataforma_em,
       decidido_por, decidido_em, separado_por, separado_em, concluido_por, concluido_em, devolvido_por, devolvido_em, motivo_devolucao, atualizado_em
     from operacoes.va_tratativas where loja = any(${lojas}::text[]) and (status <> 'concluido' or concluido_em > now() - interval '15 days') order by id` as any[];
 }
@@ -2662,7 +2684,7 @@ async function tratativaVA(eu: Usuario, b: any) {
     } else if (acao === 'reabrir') {
       // 28/12: par achado que foi para Concluído sem separar (antes do "Achei o par" ir para Separar): volta para Separar · Logística
       exige(log, 'Só a Logística reabre'); etapa('concluido'); if (a.resultado !== 'achado') throw new Erro(409, 'Só dá para reabrir um par achado');
-      [r] = await tx`update operacoes.va_tratativas set status = 'separar', resultado = null, sku_troca = null, zerar = false, separado_por = null, separado_em = null,
+      [r] = await tx`update operacoes.va_tratativas set status = 'separar', resultado = null, sku_troca = null, zerar = false, separado_por = null, separado_em = null, plataforma_em = null,
           concluido_por = null, concluido_em = null, atualizado_em = now() where id = ${a.id} returning *`;
     } else if (acao === 'voltar') {
       exige(com, 'Só o Comercial volta a decisão'); etapa('cancelar', 'separar');
