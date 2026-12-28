@@ -2631,14 +2631,15 @@ async function tratativaVA(eu: Usuario, b: any) {
     // como concluído quando as duas coisas estiverem feitas
     const foto = { pacote: txt(b.pacote, 30), qtd: Number(b.qtd) || null, forma: ['coleta', 'flex'].includes(String(b.forma)) ? String(b.forma) : null, coleta: /^\d{4}-\d{2}-\d{2}$/.test(String(b.coleta_dia || '')) ? String(b.coleta_dia) : null };
     if (acao === 'confirmar' || acao === 'achou') {
-      // 1ª etapa (21/12): a Logística confere a prateleira. Confirmou a falta → fila do Comercial; achou o par → encerra (separação normal)
+      // 1ª etapa (21/12): a Logística confere a prateleira. Confirmou a falta → fila do Comercial.
+      // 28/12 (Douglas): achou o par NÃO encerra: vai para "Separar · Logística" (sem SKU de troca) até transferir, se for o caso, e separar no Seenc.
+      // Fecha no "✓ Separado" ou sozinho quando o Seenc separar o SKU original (resultado 'achado').
       exige(log, 'Só a Logística (Vendas a enviar · editar) valida a falta'); etapa('validar');
-      const novo = acao === 'confirmar' ? 'aguardando' : 'concluido', res = acao === 'achou' ? 'achado' : null;
-      [r] = a ? await tx`update operacoes.va_tratativas set status = ${novo}, resultado = ${res}, obs = coalesce(${txt(b.obs, 500)}, obs), validado_por = ${eu.login}, validado_em = now(),
-            concluido_por = ${res ? eu.login : null}, concluido_em = ${res ? tx`now()` : null}, atualizado_em = now() where id = ${a.id} returning *`
-        : await tx`insert into operacoes.va_tratativas (canal, loja, pedido, sku, pacote, qtd, forma, coleta_dia, status, resultado, obs, validado_por, validado_em, concluido_por, concluido_em)
-            values (${canal}, ${loja}, ${pedido}, ${sku}, ${foto.pacote}, ${foto.qtd}, ${foto.forma}, ${foto.coleta}, ${novo}, ${res}, ${txt(b.obs, 500)}, ${eu.login}, now(),
-              ${res ? eu.login : null}, ${res ? tx`now()` : null}) returning *`;
+      const novo = acao === 'confirmar' ? 'aguardando' : 'separar';
+      [r] = a ? await tx`update operacoes.va_tratativas set status = ${novo}, resultado = null, zerar = case when ${acao} = 'achou' then false else zerar end, sku_troca = case when ${acao} = 'achou' then null else sku_troca end,
+            obs = coalesce(${txt(b.obs, 500)}, obs), validado_por = ${eu.login}, validado_em = now(), concluido_por = null, concluido_em = null, atualizado_em = now() where id = ${a.id} returning *`
+        : await tx`insert into operacoes.va_tratativas (canal, loja, pedido, sku, pacote, qtd, forma, coleta_dia, status, obs, validado_por, validado_em)
+            values (${canal}, ${loja}, ${pedido}, ${sku}, ${foto.pacote}, ${foto.qtd}, ${foto.forma}, ${foto.coleta}, ${novo}, ${txt(b.obs, 500)}, ${eu.login}, now()) returning *`;
     } else if (acao === 'cancelar' || acao === 'trocar') {
       exige(aprova, 'Só quem aprova trocas e cancelamentos decide (Vendas sem estoque · gerir)'); etapa('aguardando');
       const troca = acao === 'trocar' ? txt(b.sku_troca, 80)?.toUpperCase() : null; if (acao === 'trocar' && !troca) throw new Erro(400, 'Escolha a opção de troca');
@@ -2652,7 +2653,7 @@ async function tratativaVA(eu: Usuario, b: any) {
       [r] = await tx`update operacoes.va_tratativas set status = 'concluido', resultado = 'cancelado', concluido_por = ${eu.login}, concluido_em = now(), atualizado_em = now() where id = ${a.id} returning *`;
     } else if (acao === 'separado') {
       exige(log, 'Só a Logística (Vendas a enviar · editar) dá o OK da separação'); etapa('separar');
-      [r] = await tx`update operacoes.va_tratativas set status = 'concluido', resultado = 'trocado', separado_por = ${eu.login}, separado_em = now(), concluido_por = ${eu.login}, concluido_em = now(),
+      [r] = await tx`update operacoes.va_tratativas set status = 'concluido', resultado = case when sku_troca is null then 'achado' else 'trocado' end, separado_por = ${eu.login}, separado_em = now(), concluido_por = ${eu.login}, concluido_em = now(),
           endereco = coalesce(${txt(b.endereco, 120)}, endereco), atualizado_em = now() where id = ${a.id} returning *`;
     } else if (acao === 'devolver') {
       exige(log, 'Só a Logística devolve ao Comercial'); etapa('separar');
@@ -2714,7 +2715,7 @@ async function listaZerarVA(lojaQ: string | null) {
       union all
       select f.loja, upper(f.sku), f.canal, f.pedido, f.em, true from operacoes.va_faltas f
         where f.removido_em is null and f.loja = any(${lojas}::text[])
-          and not exists (select 1 from operacoes.va_tratativas t where t.canal = f.canal and t.loja = f.loja and t.pedido = f.pedido and t.sku = f.sku and t.resultado = 'achado'))
+          and not exists (select 1 from operacoes.va_tratativas t where t.canal = f.canal and t.loja = f.loja and t.pedido = f.pedido and t.sku = f.sku and (t.resultado = 'achado' or (t.status = 'separar' and t.sku_troca is null))))
     select b.loja, b.sku, array_agg(distinct b.pedido) as pedidos, array_agg(distinct b.canal) as canais, bool_or(b.manual) as manual, min(b.em) as desde,
       (select max(p.nome) from operacoes.cad_produtos p where p.cnpj_id = b.loja and p.sku = b.sku) as nome,
       z.omie_em, z.omie_por, z.mkt_em, z.mkt_por, z.seenc_em, z.seenc_por
