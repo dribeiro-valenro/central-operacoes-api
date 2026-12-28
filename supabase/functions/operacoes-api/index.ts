@@ -2446,6 +2446,16 @@ const JANELA_CARTEIRA_VA = 3;   // ressuprimento: entra na carteira o que tem co
 // por loja e plataforma. Mostra o que falta, o que foi cancelado e o que é de outra loja. Usa os relatórios subidos em Pendências de Envio.
 // Nada do comprador: só envio (código de barras), pedido, SKU, qtd, forma e coleta.
 const RESULTADOS_CX = ['ok', 'cancelado', 'cancelar', 'troca', 'pendencia', 'outra_loja', 'fora', 'futura', 'repetido'];
+// 28/12: pedidos bipados como conferidos na Conferência Extra (últimos 3 dias), com todos os pedidos/pacotes do envio:
+// Pendências de Envio avisa quando um pedido "a cancelar" ou sem decisão já foi separado/conferido
+async function conferidosCX(lojas: string[]) {
+  return await sql`select distinct b.loja, b.canal, x.pedido, b.envio, b.em, b.por from operacoes.cx_bipes b
+    cross join lateral (select b.pedido union select i.pedido from operacoes.va_itens i join operacoes.va_cargas c on c.id = i.carga_id
+        where c.loja = b.loja and c.canal = b.canal and b.envio is not null and i.envio = b.envio
+      union select i.pacote from operacoes.va_itens i join operacoes.va_cargas c on c.id = i.carga_id
+        where c.loja = b.loja and c.canal = b.canal and b.envio is not null and i.envio = b.envio and i.pacote is not null) x(pedido)
+    where b.resultado = 'ok' and b.dia >= ${addDias(hojeBRT(), -3)}::date and b.loja = any(${lojas}::text[]) and x.pedido is not null` as any[];
+}
 async function conferenciaCX(lojaQ: string | null, canalQ: string | null) {
   const loja = String(lojaQ || '').toUpperCase(), canal = String(canalQ || 'meli');
   if (!LOJAS_VA.includes(loja) || !CANAIS_VA.includes(canal)) throw new Erro(400, 'Escolha a loja e a plataforma');
@@ -2561,7 +2571,7 @@ async function listarVendasAbertasVA(lojaQ: string | null) {
   // sem estoque em nenhuma loja → sugestões de troca
   const zerados = [...new Set([...skus.filter((k) => !Object.values(estoque[k] || {}).some((v) => v.fisico > 0)), ...faltas.map((f) => f.sku)])];
   return { lojas, cargas, itens, estoque, estoque_em: Object.fromEntries((sync as any[]).map((s) => [s.loja, s.em])),
-    separacoes_em: Object.fromEntries((sepC as any[]).map((s) => [s.loja, s.em])), justificativas: just, sugestoes: await sugestoesVA(zerados), fechadas_seenc: await fecharPeloSeencVA(lojas), tratativas: await tratativasVA(lojas), faltas,
+    separacoes_em: Object.fromEntries((sepC as any[]).map((s) => [s.loja, s.em])), justificativas: just, sugestoes: await sugestoesVA(zerados), fechadas_seenc: await fecharPeloSeencVA(lojas), tratativas: await tratativasVA(lojas), faltas, conferidos_cx: await conferidosCX(lojas),
     zerar: await sql`select loja, sku, omie_por, omie_em, mkt_por, mkt_em, seenc_por, seenc_em from operacoes.va_zerar where loja = any(${lojas}::text[])
       and (sku = any(${skus}::text[]) or sku in (select sku from operacoes.va_tratativas where status <> 'concluido' or concluido_em > now() - interval '15 days'))`,
     janela_carteira: JANELA_CARTEIRA_VA, hoje: hojeBRT() };
