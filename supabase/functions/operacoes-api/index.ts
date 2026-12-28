@@ -2681,7 +2681,7 @@ async function fecharPeloSeencVA(lojas: string[]) {
       m as (select id, em from c0 where not no_rel and (
           ucanal <> 'meli'
           or ((status = 'cancelar' or resultado = 'cancelado') and viu_canc)
-          or ((status = 'separar' or resultado in ('trocado', 'achado')) and (viu_env or (not viu and jsonb_array_length(canc) > 0)))))
+          or ((status = 'separar' or resultado in ('trocado', 'achado')) and (viu_env or (not viu and jsonb_array_length(canc) > 0 and jsonb_array_length(vis) > 0)))))   -- vistos vazio = relatório subido pela versão antiga: sem prova
     update operacoes.va_tratativas t set plataforma_em = m.em, atualizado_em = now(),
       status = 'concluido',
       resultado = case when t.status = 'concluido' then t.resultado when t.status = 'cancelar' then 'cancelado' when t.sku_troca is null then 'achado' else 'trocado' end,
