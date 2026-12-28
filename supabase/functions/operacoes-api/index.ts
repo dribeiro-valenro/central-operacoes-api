@@ -2659,6 +2659,11 @@ async function tratativaVA(eu: Usuario, b: any) {
       exige(log, 'Só a Logística devolve ao Comercial'); etapa('separar');
       const mot = txt(b.motivo, 300); if (!mot) throw new Erro(400, 'Diga o motivo (ex.: não achei o par no endereço)');
       [r] = await tx`update operacoes.va_tratativas set status = 'aguardando', devolvido_por = ${eu.login}, devolvido_em = now(), motivo_devolucao = ${mot}, atualizado_em = now() where id = ${a.id} returning *`;
+    } else if (acao === 'reabrir') {
+      // 28/12: par achado que foi para Concluído sem separar (antes do "Achei o par" ir para Separar): volta para Separar · Logística
+      exige(log, 'Só a Logística reabre'); etapa('concluido'); if (a.resultado !== 'achado') throw new Erro(409, 'Só dá para reabrir um par achado');
+      [r] = await tx`update operacoes.va_tratativas set status = 'separar', resultado = null, sku_troca = null, zerar = false, separado_por = null, separado_em = null,
+          concluido_por = null, concluido_em = null, atualizado_em = now() where id = ${a.id} returning *`;
     } else if (acao === 'voltar') {
       exige(com, 'Só o Comercial volta a decisão'); etapa('cancelar', 'separar');
       [r] = await tx`update operacoes.va_tratativas set status = 'aguardando', atualizado_em = now() where id = ${a.id} returning *`;
