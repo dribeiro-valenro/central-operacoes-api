@@ -3998,6 +3998,8 @@ const ROBO_REPO = 'dribeiro-valenro/robo-seenc';
 // depois: outro disparo feito logo em seguida (os dois workflows têm concurrency "robo-seenc": o segundo espera o primeiro terminar, sem dois logins ao mesmo tempo)
 const DISPAROS_ROBO: Record<string, { arquivo: string; inputs: Record<string, string>; nome: string; depois?: string }> = {
   ressuprimento: { arquivo: 'seenc.yml', nome: 'estoque + separações de hoje (ressuprimento)', inputs: { modo: 'completo', acoes: 'parcial', periodo: 'hoje', lojas: 'DIGOS,CACAL,DROSA' } },
+  // 28/12: Pendências de Envio › "Só separações" (o Seenc só gera o relatório de estoque 1x por hora)
+  separacoes: { arquivo: 'seenc.yml', nome: 'só separações de hoje', inputs: { modo: 'completo', acoes: 'Separações', periodo: 'hoje', lojas: 'DIGOS,CACAL,DROSA' } },
   fechamento: { arquivo: 'seenc.yml', nome: 'fechamento do dia (todas as ações)', inputs: { modo: 'completo', acoes: 'todas', periodo: 'hoje', lojas: 'DIGOS,CACAL,DROSA' } },
   estoque: { arquivo: 'estoque.yml', nome: 'estoque por posição', inputs: { modo: 'estoque', lojas: 'DIGOS,CACAL,DROSA' } },
   // 18/12: botão "Inventários + estoque" da Gestão - Estoque: inventários de hoje (viram fichas sozinhos) e, em seguida, o estoque
@@ -6741,7 +6743,7 @@ Deno.serve(async (req) => {
       const b = await req.json().catch(() => ({}));
       if (seg && hdr && hdr === seg) return json(await dispararRobo(String(b.tipo || ''), 'agendamento'));
       const eu = await usuarioComAlguma(req, [['estoque', 'editar'], ['ressuprimento', 'editar'], ['vendas_abertas', 'editar']]);
-      if (!['ressuprimento', 'estoque', 'inventario', 'enderecos'].includes(String(b.tipo))) throw new Erro(400, 'Pela tela só dá para pedir o estoque, os inventários, os endereços ou o ressuprimento');
+      if (!['ressuprimento', 'separacoes', 'estoque', 'inventario', 'enderecos'].includes(String(b.tipo))) throw new Erro(400, 'Pela tela só dá para pedir o estoque, as separações, os inventários, os endereços ou o ressuprimento');
       // quem só edita Vendas a enviar pode pedir só a rodada estoque + separações (o botão daquela tela)
       if (String(b.tipo) !== 'ressuprimento' && !pode(eu, 'estoque', 'editar') && !pode(eu, 'ressuprimento', 'editar')) throw new Erro(403, 'Sem permissão para este disparo');
       if (String(b.tipo) === 'enderecos' && !pode(eu, 'estoque', 'editar')) throw new Erro(403, 'Sem permissão para este disparo');
