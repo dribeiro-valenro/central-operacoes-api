@@ -2512,8 +2512,10 @@ async function subirVendasAbertasVA(eu: Usuario, b: any) {
     const uni = rows.reduce((t: number, x: any) => t + x.qtd, 0);
     // 28/12: cancelados do relatório (só envio + pedido) para a Conferência Extra avisar quando alguém bipar um pacote cancelado
     const canc = (Array.isArray(b.cancelados) ? b.cancelados : []).slice(0, 5000).map((x: any) => ({ envio: txt(x?.envio, 40), pedido: txt(x?.pedido, 30) })).filter((x: any) => x.envio || x.pedido);
-    const [c] = await tx`insert into operacoes.va_cargas (canal, loja, gerado_em, enviado_por, arquivo, itens, unidades, resumo, cancelados)
-      values (${canal}, ${loja}, ${gerado}, ${eu.login}, ${txt(b.arquivo, 200)}, ${rows.length}, ${uni}, ${resumo ? tx.json(resumo) : null}, ${canc.length ? tx.json(canc) : null}) returning id`;
+    // 28/12: pedidos do relatório que NÃO estão a enviar (cancelado / enviado / outro): prova para a baixa pela plataforma
+    const vis = (Array.isArray(b.vistos) ? b.vistos : []).slice(0, 20000).map((x: any) => ({ pedido: txt(x?.pedido, 30), cat: ['cancelado', 'enviado', 'outro'].includes(String(x?.cat)) ? String(x.cat) : 'outro' })).filter((x: any) => x.pedido);
+    const [c] = await tx`insert into operacoes.va_cargas (canal, loja, gerado_em, enviado_por, arquivo, itens, unidades, resumo, cancelados, vistos)
+      values (${canal}, ${loja}, ${gerado}, ${eu.login}, ${txt(b.arquivo, 200)}, ${rows.length}, ${uni}, ${resumo ? tx.json(resumo) : null}, ${canc.length ? tx.json(canc) : null}, ${vis.length ? tx.json(vis) : null}) returning id`;
     if (rows.length) await tx`insert into operacoes.va_itens (carga_id, pedido, pacote, envio, venda_em, sku, qtd, forma, situacao, coleta_dia)
       select ${c.id}, x.pedido, x.pacote, x.envio, x.venda_em, x.sku, x.qtd, x.forma, x.situacao, x.coleta_dia
       from jsonb_to_recordset(${tx.json(rows)}::jsonb) as x(pedido text, pacote text, envio text, venda_em timestamptz, sku text, qtd numeric, forma text, situacao text, coleta_dia date)`;
@@ -2657,15 +2659,29 @@ async function fecharPeloSeencVA(lojas: string[]) {
   // Grava plataforma_em em tudo que já foi decidido (inclusive o que foi concluído à mão: vira a tag "validado no relatório da plataforma").
   // Proteções: o relatório tem itens; a coleta do pedido já chegou na data do relatório (se subirem só o relatório de hoje, os
   // pedidos de coleta futura não somem por engano).
-  const plat = await sql`with ult as (select distinct on (loja, canal) id, loja, canal, coalesce(gerado_em, enviado_em) as em, itens
+  // 28/12 (erro achado pelo Douglas): no ML, sumir do relatório não basta — um Excel baixado com filtro ("Prontas para enviar") ou uma
+  // situação que o leitor não reconhecia (troca do ML) fechava tratativa à toa. No ML agora precisa de PROVA:
+  //  · Cancelar: o pedido aparece como cancelado no relatório (lista de cancelados/vistos);
+  //  · Separar/trocado: aparece como enviado, OU sumiu de um relatório completo (que traz cancelados) e não aparece com outra situação.
+  // Shopee, Shein e TikTok seguem a regra do sumiço (os relatórios delas só trazem o a enviar).
+  const plat = await sql`with ult as (select distinct on (loja, canal) id, loja, canal, coalesce(gerado_em, enviado_em) as em, itens,
+          coalesce(cancelados, '[]'::jsonb) as canc, coalesce(vistos, '[]'::jsonb) as vis
         from operacoes.va_cargas where loja = any(${lojas}::text[]) order by loja, canal, id desc),
-      m as (select t.id, u.em from operacoes.va_tratativas t join ult u on u.loja = t.loja and u.canal = t.canal and u.itens > 0
+      c0 as (select t.*, u.em, u.canc, u.vis, u.canal as ucanal,
+          exists (select 1 from operacoes.va_itens i where i.carga_id = u.id and (i.pedido in (t.pedido, t.pacote) or i.pacote in (t.pedido, t.pacote))) as no_rel,
+          exists (select 1 from jsonb_array_elements(u.canc) x where x->>'pedido' in (t.pedido, t.pacote))
+            or exists (select 1 from jsonb_array_elements(u.vis) x where x->>'pedido' in (t.pedido, t.pacote) and x->>'cat' = 'cancelado') as viu_canc,
+          exists (select 1 from jsonb_array_elements(u.vis) x where x->>'pedido' in (t.pedido, t.pacote) and x->>'cat' = 'enviado') as viu_env,
+          exists (select 1 from jsonb_array_elements(u.vis) x where x->>'pedido' in (t.pedido, t.pacote)) as viu
+        from operacoes.va_tratativas t join ult u on u.loja = t.loja and u.canal = t.canal and u.itens > 0
         where t.plataforma_em is null
           and (t.status in ('cancelar', 'separar') or (t.status = 'concluido' and t.concluido_em > now() - interval '15 days'))
           and u.em > coalesce(t.decidido_em, t.validado_em, t.criado_em)
-          and (t.coleta_dia is null or t.coleta_dia <= (u.em at time zone 'America/Sao_Paulo')::date)
-          and not exists (select 1 from operacoes.va_itens i where i.carga_id = u.id
-            and (i.pedido in (t.pedido, t.pacote) or i.pacote in (t.pedido, t.pacote))))
+          and (t.coleta_dia is null or t.coleta_dia <= (u.em at time zone 'America/Sao_Paulo')::date)),
+      m as (select id, em from c0 where not no_rel and (
+          ucanal <> 'meli'
+          or ((status = 'cancelar' or resultado = 'cancelado') and viu_canc)
+          or ((status = 'separar' or resultado in ('trocado', 'achado')) and (viu_env or (not viu and jsonb_array_length(canc) > 0)))))
     update operacoes.va_tratativas t set plataforma_em = m.em, atualizado_em = now(),
       status = 'concluido',
       resultado = case when t.status = 'concluido' then t.resultado when t.status = 'cancelar' then 'cancelado' when t.sku_troca is null then 'achado' else 'trocado' end,
