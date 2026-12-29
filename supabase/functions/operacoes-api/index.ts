@@ -2448,6 +2448,15 @@ const JANELA_CARTEIRA_VA = 3;   // ressuprimento: entra na carteira o que tem co
 const RESULTADOS_CX = ['ok', 'cancelado', 'cancelar', 'troca', 'pendencia', 'outra_loja', 'fora', 'futura', 'repetido'];
 // 28/12: pedidos bipados como conferidos na Conferência Extra (últimos 3 dias), com todos os pedidos/pacotes do envio:
 // Pendências de Envio avisa quando um pedido "a cancelar" ou sem decisão já foi separado/conferido
+// 29/12 (Douglas): Pendências › Transferir de outra loja: onde está cada SKU, por loja e endereço (último estoque do Seenc de cada loja)
+async function enderecosSkuVA(skusQ: string | null) {
+  const skus = [...new Set(String(skusQ || '').split(',').map((s) => s.trim().toUpperCase()).filter(Boolean))].slice(0, 300);
+  if (!skus.length) return { linhas: [] };
+  const L = await sql`select cnpj_id as loja, sku, path_endereco as pos, sum(estq_fisico)::float as q from operacoes.rs_estoque
+    where sync_id in (select max(id) from operacoes.rs_sync where status = 'ok' group by cnpj_id) and sku = any(${skus}::text[])
+    group by 1, 2, 3 having sum(estq_fisico) > 0 order by 2, 1, 4 desc` as any[];
+  return { linhas: L };
+}
 async function conferidosCX(lojas: string[]) {
   return await sql`select distinct b.loja, b.canal, x.pedido, b.envio, b.em, b.por from operacoes.cx_bipes b
     cross join lateral (select b.pedido union select i.pedido from operacoes.va_itens i join operacoes.va_cargas c on c.id = i.carga_id
@@ -6793,6 +6802,10 @@ Deno.serve(async (req) => {
       return json(await subirVendasAbertasVA(eu, await req.json().catch(() => ({}))));
     }
     // ---- Conferência Extra - Cross (28/12)
+    if (rota === '/vendas-abertas/enderecos' && req.method === 'GET') {
+      await usuarioDaRequisicao(req, 'vendas_abertas', 'ver');
+      return json(await enderecosSkuVA(url.searchParams.get('skus')));
+    }
     if (rota === '/cross-conferencia' && req.method === 'GET') {
       await usuarioDaRequisicao(req, 'vendas_abertas', 'ver');
       return json(await conferenciaCX(url.searchParams.get('loja'), url.searchParams.get('canal')));
