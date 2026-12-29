@@ -2546,7 +2546,7 @@ async function conferidosCX(lojas: string[]) {
         where c.loja = b.loja and c.canal = b.canal and b.envio is not null and i.envio = b.envio
       union select i.pacote from operacoes.va_itens i join operacoes.va_cargas c on c.id = i.carga_id
         where c.loja = b.loja and c.canal = b.canal and b.envio is not null and i.envio = b.envio and i.pacote is not null) x(pedido)
-    where b.resultado = 'ok' and b.dia >= ${addDias(hojeBRT(), -3)}::date and b.loja = any(${lojas}::text[]) and x.pedido is not null` as any[];
+    where b.resultado = 'ok' and b.arquivado_em is null and b.dia >= ${addDias(hojeBRT(), -3)}::date and b.loja = any(${lojas}::text[]) and x.pedido is not null` as any[];
 }
 async function conferenciaCX(lojaQ: string | null, canalQ: string | null) {
   const loja = String(lojaQ || '').toUpperCase(), canal = String(canalQ || 'meli');
@@ -2557,12 +2557,14 @@ async function conferenciaCX(lojaQ: string | null, canalQ: string | null) {
   const itens = ids.length ? await sql`select c.loja, i.envio, i.pedido, i.pacote, i.sku, i.qtd::float as qtd, i.forma, i.situacao, i.coleta_dia::text as coleta_dia
     from operacoes.va_itens i join operacoes.va_cargas c on c.id = i.carga_id where i.carga_id = any(${ids}::bigint[])` as any[] : [];
   const bipes = await sql`select id, codigo, envio, pedido, resultado, detalhe, por, em from operacoes.cx_bipes
-    where dia = ${hojeBRT()}::date and loja = ${loja} and canal = ${canal} order by em` as any[];
+    where dia = ${hojeBRT()}::date and loja = ${loja} and canal = ${canal} and arquivado_em is null order by em` as any[];
+  const [rein] = await sql`select max(arquivado_em) as em, (array_agg(arquivado_por order by arquivado_em desc))[1] as por, count(*)::int as n from operacoes.cx_bipes
+    where dia = ${hojeBRT()}::date and loja = ${loja} and canal = ${canal} and arquivado_em is not null` as any[];
   // 28/12: cruza com as tratativas de Pendências de Envio: o Comercial pode ter decidido cancelar e ainda não ter cancelado na plataforma
   // (o pacote não pode sair), ou trocado o par (conferir o SKU do pacote), ou a falta ainda estar sem decisão.
   const trat = await sql`select pedido, pacote, sku, status, resultado, sku_troca, decidido_por, decidido_em from operacoes.va_tratativas
     where loja = ${loja} and canal = ${canal} and (status <> 'concluido' or (concluido_em > now() - interval '15 days' and resultado in ('cancelado', 'trocado')))` as any[];
-  return { loja, canal, hoje: hojeBRT(), tratativas: trat,
+  return { loja, canal, hoje: hojeBRT(), tratativas: trat, reiniciada: rein?.n ? rein : null,
     relatorio: minha ? { gerado_em: minha.gerado_em, enviado_em: minha.enviado_em, enviado_por: minha.enviado_por, arquivo: minha.arquivo } : null,
     itens: itens.filter((i) => i.loja === loja).map(({ loja: _l, ...i }) => i),
     cancelados: minha?.cancelados || [],
@@ -2578,13 +2580,22 @@ async function biparCX(eu: Usuario, b: any) {
   const codigo = txt(b.codigo, 120); if (!codigo) throw new Erro(400, 'Código vazio');
   const envio = txt(b.envio, 40), pedido = txt(b.pedido, 30);
   if (res === 'ok' && envio) {
-    const [ja] = await sql`select por, em from operacoes.cx_bipes where dia = ${hojeBRT()}::date and loja = ${loja} and canal = ${canal} and envio = ${envio} and resultado = 'ok'`;
+    const [ja] = await sql`select por, em from operacoes.cx_bipes where dia = ${hojeBRT()}::date and loja = ${loja} and canal = ${canal} and envio = ${envio} and resultado = 'ok' and arquivado_em is null`;
     if (ja) { const [r] = await sql`insert into operacoes.cx_bipes (loja, canal, codigo, envio, pedido, resultado, detalhe, por) values (${loja}, ${canal}, ${codigo}, ${envio}, ${pedido}, 'repetido', ${`já bipado por ${ja.por}`}, ${eu.login}) returning *`;
       return { repetido: true, ja, bipe: r }; }
   }
   const [r] = await sql`insert into operacoes.cx_bipes (loja, canal, codigo, envio, pedido, resultado, detalhe, por)
     values (${loja}, ${canal}, ${codigo}, ${envio}, ${pedido}, ${res}, ${txt(b.detalhe, 200)}, ${eu.login}) returning *`;
   return { bipe: r };
+}
+// 29/12 (Douglas): reiniciar a conferência do dia (loja + plataforma). Os bipes não são apagados: ficam arquivados (quem e quando).
+async function reiniciarCX(eu: Usuario, b: any) {
+  const loja = String(b.loja || '').toUpperCase(), canal = String(b.canal || 'meli');
+  if (!LOJAS_VA.includes(loja) || !CANAIS_VA.includes(canal)) throw new Erro(400, 'Escolha a loja e a plataforma');
+  const r = await sql`update operacoes.cx_bipes set arquivado_em = now(), arquivado_por = ${eu.login}
+    where dia = ${hojeBRT()}::date and loja = ${loja} and canal = ${canal} and arquivado_em is null returning id`;
+  await auditar(eu.login, 'cross_conf.reiniciar', `${loja}|${canal}|${hojeBRT()}`, null, { bipes: r.length });
+  return { ok: true, arquivados: r.length };
 }
 async function desfazerCX(eu: Usuario, b: any) {
   const id = Number(b.id); if (!id) throw new Erro(400, 'Bipe inválido');
@@ -6910,6 +6921,10 @@ Deno.serve(async (req) => {
     if (rota === '/cross-conferencia/bipe' && req.method === 'POST') {
       const eu = await usuarioDaRequisicao(req, 'vendas_abertas', 'editar');
       return json(await biparCX(eu, await req.json().catch(() => ({}))));
+    }
+    if (rota === '/cross-conferencia/reiniciar' && req.method === 'POST') {
+      const eu = await usuarioDaRequisicao(req, 'vendas_abertas', 'editar');
+      return json(await reiniciarCX(eu, await req.json().catch(() => ({}))));
     }
     if (rota === '/cross-conferencia/desfazer' && req.method === 'POST') {
       const eu = await usuarioDaRequisicao(req, 'vendas_abertas', 'editar');
