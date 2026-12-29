@@ -2532,9 +2532,9 @@ async function corrugadosEST(diasQ: string | null, maxQ: string | null) {
         where tipo = 'separacao' and cnpj_id = 'DIGOS' and dia >= ${de}::date and coalesce(motivo_abandono, '') = '' and sku in (select sku from est) group by 1),
       ult as (select sku, max(dia) as ult from operacoes.seenc_acoes where tipo = 'separacao' and cnpj_id = 'DIGOS' and coalesce(motivo_abandono, '') = '' and sku in (select sku from est) group by 1),
       alo as (select sku, max(dia) as ult from operacoes.seenc_acoes where tipo = 'alocacao' and cnpj_id = 'DIGOS' and sku in (select sku from est) group by 1),
-      meta as (select distinct on (sku) sku, sku_pai, cor, tamanho, nome from operacoes.cad_produtos where sku in (select sku from est) order by sku, ativo desc nulls last)
+      meta as (select distinct on (sku) sku, sku_pai, cor, tamanho, nome, marca from operacoes.cad_produtos where sku in (select sku from est) order by sku, ativo desc nulls last)
     select est.sku, est.pos, est.q, coalesce(sai.q, 0) as saidas, ult.ult::text as ult_saida, alo.ult::text as ult_alocacao,
-      m.sku_pai, m.cor, m.tamanho, m.nome
+      m.sku_pai, m.cor, m.tamanho, m.nome, m.marca
     from est left join sai on sai.sku = est.sku left join ult on ult.sku = est.sku left join alo on alo.sku = est.sku left join meta m on m.sku = est.sku
     where coalesce(sai.q, 0) <= ${max}` as any[];
   const [sy] = await sql`select coalesce(fim, atualizado_em) as em from operacoes.rs_sync where status = 'ok' and cnpj_id = 'DIGOS' order by id desc limit 1` as any[];
