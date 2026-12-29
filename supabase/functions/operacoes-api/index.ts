@@ -3755,6 +3755,14 @@ async function visaoEST(lojaQ: unknown) {
   const I0 = await sql`select distinct on (path_endereco) path_endereco as pos, lojas, inventariado_por, coalesce(data_inv, (feito_em at time zone 'America/Sao_Paulo')::date)::text as em, feito_por from operacoes.est_inventarios
     order by path_endereco, coalesce(data_inv, (feito_em at time zone 'America/Sao_Paulo')::date) desc, feito_em desc`;
   const IM = new Map<string, any>(); for (const i of I0 as any[]) { const pos = canonEST(i.pos), x = IM.get(pos); if (!x || i.em > x.em) IM.set(pos, { ...i, pos }); }
+  // 29/12 (Douglas): o inventário feito direto no Seenc (Gerenciamento de inventários, trazido pelo robô de Ações de usuários) também conta
+  // como último inventário do endereço — antes só valia a ficha registrada no portal (a Rua 2 do Bloco 4, inventariada em 24/12, aparecia
+  // com a data de setembro). Fica a data mais recente entre as duas fontes.
+  const IS = await sql`select cnpj_id as loja, endereco as pos, max(dia)::text as em, (array_agg(operador order by feito_em desc nulls last))[1] as por
+    from operacoes.seenc_acoes where tipo = 'inventario' and cnpj_id = any(${lojas}::text[]) and endereco is not null and coalesce(operador, '') <> ''
+      and endereco !~* '(^|-)BL0-RUA0-P0' group by 1, 2`;
+  for (const i of IS as any[]) { const pos = canonEST(i.pos), x = IM.get(pos);
+    if (!x || i.em > x.em) IM.set(pos, { pos, lojas: [i.loja], inventariado_por: i.por, em: i.em, feito_por: 'Seenc', seenc: true }); }
   const I = [...IM.values()];
   // prédios vazios também aparecem (o inventário no Seenc zera o prédio e ele sumia da lista, sem dar para registrar):
   // todos os prédios do croqui do bloco (Layout do galpão) e os endereços que já tiveram inventário, com 0 pares
@@ -3804,7 +3812,7 @@ async function visaoEST(lojaQ: unknown) {
     // 27/12: última vez que o robô trouxe os inventários do Seenc (Ações de usuários › Inventários), por loja
     inv_seenc: await sql`select distinct on (cnpj_id) cnpj_id as loja, coalesce(concluido_em, criado_em) as em, periodo_fim::text as ate, linhas_arquivo as linhas
       from operacoes.seenc_cargas where tipo = 'inventario' and status = 'ok' and cnpj_id = any(${lojas}::text[]) order by cnpj_id, id desc`,
-    inventarios: Object.fromEntries((I as any[]).map((i) => [i.pos, { em: i.em, por: i.inventariado_por || i.feito_por }])) };
+    inventarios: Object.fromEntries((I as any[]).map((i) => [i.pos, { em: i.em, por: i.inventariado_por || i.feito_por, seenc: i.seenc || undefined }])) };
 }
 async function buscaEST(lojaQ: unknown, qRaw: unknown) {
   const q = String(qRaw || '').trim().toUpperCase(); if (q.length < 3) throw new Erro(400, 'Digite pelo menos 3 caracteres (SKU, EAN, nome ou endereço)');
