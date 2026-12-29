@@ -145,17 +145,18 @@ const TELAS: Record<string, { nome: string; grupo: string; niveis: string[] }> =
   transf:        { nome: 'Gestão - Transferências', grupo: 'Logística · Ferramentas', niveis: ['ver', 'editar', 'gerir'] },   // editar: lança e avança etapas · gerir: cancela e volta etapa
   vendafunc:     { nome: 'Venda Funcionários (quadro)', grupo: 'Comercial', niveis: ['ver', 'editar', 'gerir'] },        // ver: quadro sem valores · editar: Separado/Entregue · gerir: lança com valores
   vendafunc_fin: { nome: 'Venda Funcionários (financeiro)', grupo: 'Comercial', niveis: ['ver', 'editar'] },              // ver: valores e parcelas · editar: dá baixa
+  inv_solic:     { nome: 'Gestão - Estoque · Solicitação de inventários', grupo: 'Logística · Ferramentas', niveis: ['ver', 'editar', 'gerir'] },   // 29/12 · editar: avança Realizado/OMIE/Plataformas · gerir: solicita, valida (Comercial), volta e cancela
   pessoas:       { nome: 'Pessoas e acessos', grupo: 'Administração', niveis: ['ver', 'editar'] },
 };
 // O que cada perfil recebe por padrão
 const MODELOS: Record<string, Record<string, string>> = {
-  admin:       { vendas_trat: 'editar', vendas_abertas: 'editar', insumos: 'gerir', estoque: 'editar', vendafunc: 'gerir', vendafunc_fin: 'editar', separacao: 'editar', ressuprimento: 'editar', produtividade: 'editar', full: 'gerir', full_plan: 'gerir', full_comercial: 'editar',  cross: 'gerir',  abandono: 'gerir',  layout: 'editar',  seenc: 'editar',  mkt: 'gerir', transf: 'gerir', pesq_ean: 'editar',  motoristas: 'editar', ponto: 'gerir', alocacao: 'editar',  pessoas: 'editar' },
-  lider:       { vendas_trat: 'ver', vendas_abertas: 'editar', insumos: 'gerir', estoque: 'editar', vendafunc: 'editar', vendafunc_fin: 'nenhum', separacao: 'ver', ressuprimento: 'editar', produtividade: 'editar', full: 'gerir', full_plan: 'gerir', full_comercial: 'ver',  cross: 'gerir',  abandono: 'gerir',  layout: 'ver',  seenc: 'ver',  mkt: 'gerir', transf: 'gerir', pesq_ean: 'editar',  motoristas: 'editar', ponto: 'editar', alocacao: 'editar', pessoas: 'nenhum' },
+  admin:       { inv_solic: 'gerir', vendas_trat: 'editar', vendas_abertas: 'editar', insumos: 'gerir', estoque: 'editar', vendafunc: 'gerir', vendafunc_fin: 'editar', separacao: 'editar', ressuprimento: 'editar', produtividade: 'editar', full: 'gerir', full_plan: 'gerir', full_comercial: 'editar',  cross: 'gerir',  abandono: 'gerir',  layout: 'editar',  seenc: 'editar',  mkt: 'gerir', transf: 'gerir', pesq_ean: 'editar',  motoristas: 'editar', ponto: 'gerir', alocacao: 'editar',  pessoas: 'editar' },
+  lider:       { inv_solic: 'gerir', vendas_trat: 'ver', vendas_abertas: 'editar', insumos: 'gerir', estoque: 'editar', vendafunc: 'editar', vendafunc_fin: 'nenhum', separacao: 'ver', ressuprimento: 'editar', produtividade: 'editar', full: 'gerir', full_plan: 'gerir', full_comercial: 'ver',  cross: 'gerir',  abandono: 'gerir',  layout: 'ver',  seenc: 'ver',  mkt: 'gerir', transf: 'gerir', pesq_ean: 'editar',  motoristas: 'editar', ponto: 'editar', alocacao: 'editar', pessoas: 'nenhum' },
   // Analista: opera as ferramentas e vê os indicadores; não gerencia gente nem exclui registros
-  analista:    { vendas_trat: 'ver', vendas_abertas: 'editar', insumos: 'editar', estoque: 'ver', vendafunc: 'ver', vendafunc_fin: 'nenhum', separacao: 'ver', ressuprimento: 'ver', produtividade: 'ver',    full: 'editar', full_plan: 'editar', full_comercial: 'nenhum', cross: 'editar', abandono: 'editar',  layout: 'nenhum',  seenc: 'nenhum',  mkt: 'ver', transf: 'editar', pesq_ean: 'editar', motoristas: 'editar', ponto: 'nenhum', alocacao: 'nenhum', pessoas: 'nenhum' },
-  operacional: { vendas_trat: 'nenhum', vendas_abertas: 'ver', insumos: 'editar', estoque: 'editar', vendafunc: 'editar', vendafunc_fin: 'nenhum', separacao: 'nenhum', ressuprimento: 'ver', produtividade: 'nenhum', full: 'editar', full_plan: 'nenhum', full_comercial: 'nenhum', cross: 'editar', abandono: 'editar',  layout: 'nenhum',  seenc: 'nenhum',  mkt: 'gerir', transf: 'editar', pesq_ean: 'ver', motoristas: 'editar', ponto: 'nenhum', alocacao: 'nenhum', pessoas: 'nenhum' },
+  analista:    { inv_solic: 'editar', vendas_trat: 'ver', vendas_abertas: 'editar', insumos: 'editar', estoque: 'ver', vendafunc: 'ver', vendafunc_fin: 'nenhum', separacao: 'ver', ressuprimento: 'ver', produtividade: 'ver',    full: 'editar', full_plan: 'editar', full_comercial: 'nenhum', cross: 'editar', abandono: 'editar',  layout: 'nenhum',  seenc: 'nenhum',  mkt: 'ver', transf: 'editar', pesq_ean: 'editar', motoristas: 'editar', ponto: 'nenhum', alocacao: 'nenhum', pessoas: 'nenhum' },
+  operacional: { inv_solic: 'editar', vendas_trat: 'nenhum', vendas_abertas: 'ver', insumos: 'editar', estoque: 'editar', vendafunc: 'editar', vendafunc_fin: 'nenhum', separacao: 'nenhum', ressuprimento: 'ver', produtividade: 'nenhum', full: 'editar', full_plan: 'nenhum', full_comercial: 'nenhum', cross: 'editar', abandono: 'editar',  layout: 'nenhum',  seenc: 'nenhum',  mkt: 'gerir', transf: 'editar', pesq_ean: 'ver', motoristas: 'editar', ponto: 'nenhum', alocacao: 'nenhum', pessoas: 'nenhum' },
   // RH: só o ponto (o resto, se precisar, entra como exceção na pessoa)
-  rh:          { vendas_trat: 'nenhum', vendas_abertas: 'nenhum', insumos: 'nenhum', estoque: 'nenhum', vendafunc: 'nenhum', vendafunc_fin: 'nenhum', separacao: 'nenhum', ressuprimento: 'nenhum', produtividade: 'nenhum', full: 'nenhum', full_plan: 'nenhum', full_comercial: 'nenhum', cross: 'nenhum', abandono: 'nenhum',  layout: 'nenhum',  seenc: 'nenhum',  mkt: 'nenhum', transf: 'nenhum', pesq_ean: 'nenhum', motoristas: 'nenhum', ponto: 'gerir', alocacao: 'nenhum',  pessoas: 'nenhum' },
+  rh:          { inv_solic: 'nenhum', vendas_trat: 'nenhum', vendas_abertas: 'nenhum', insumos: 'nenhum', estoque: 'nenhum', vendafunc: 'nenhum', vendafunc_fin: 'nenhum', separacao: 'nenhum', ressuprimento: 'nenhum', produtividade: 'nenhum', full: 'nenhum', full_plan: 'nenhum', full_comercial: 'nenhum', cross: 'nenhum', abandono: 'nenhum',  layout: 'nenhum',  seenc: 'nenhum',  mkt: 'nenhum', transf: 'nenhum', pesq_ean: 'nenhum', motoristas: 'nenhum', ponto: 'gerir', alocacao: 'nenhum',  pessoas: 'nenhum' },
 };
 // ver < editar (atualizar etapas e coletas) < gerir (criar/excluir envio, mudar plano, loja, pedido, data)
 // "resumo" (só One-on-One): vê o andamento do time e o compilado anônimo, sem abrir a ficha de ninguém
@@ -2456,6 +2457,88 @@ async function enderecosSkuVA(skusQ: string | null) {
     where sync_id in (select max(id) from operacoes.rs_sync where status = 'ok' group by cnpj_id) and sku = any(${skus}::text[])
     group by 1, 2, 3 having sum(estq_fisico) > 0 order by 2, 1, 4 desc` as any[];
   return { linhas: L };
+}
+// ---- 29/12 (Douglas): Gestão - Estoque › Solicitação Inventários (kanban) ----
+// solicitado (pede: líder comercial/logístico = inv_solic gerir) → realizado (Seenc) → omie → plataformas (Logística = editar) → comercial (gerir)
+const ETAPAS_INV = ['solicitado', 'realizado', 'omie', 'plataformas', 'comercial'];
+async function listaInvSol() {
+  const L = await sql`select * from operacoes.inv_solicitacoes where status not in ('comercial', 'cancelado') or atualizado_em > now() - interval '30 days' order by solicitado_em desc limit 500` as any[];
+  // prova do Seenc: inventários dos SKUs (ou de todas as variações do pai) feitos depois da solicitação, na loja pedida
+  const abertos = L.filter((x) => x.status === 'solicitado' || x.status === 'realizado');
+  const ev: Record<string, any> = {};
+  for (const x of abertos) {
+    const [r] = await sql`select count(distinct a.sku)::int as skus, count(distinct a.endereco)::int as enderecos, max(a.feito_em) as em, coalesce(sum(a.qtd), 0)::float as pares
+      from operacoes.seenc_acoes a where a.tipo = 'inventario' and a.cnpj_id = ${x.loja} and a.dia >= (${x.solicitado_em}::timestamptz at time zone 'America/Sao_Paulo')::date
+        and (a.sku = any(${x.skus || []}::text[]) or (${x.skus === null} and a.sku in (select sku from operacoes.cad_produtos where sku_pai = ${x.sku_pai})))`;
+    if (r?.skus) ev[x.id] = r;
+  }
+  const pais = [...new Set(L.map((x) => x.sku_pai))];
+  const nomes = pais.length ? await sql`select distinct on (sku_pai) sku_pai, nome, modelo from operacoes.cad_produtos where sku_pai = any(${pais}::text[]) order by sku_pai, ativo desc nulls last` as any[] : [];
+  const vars = pais.length ? await sql`select sku_pai, count(distinct sku)::int as n from operacoes.cad_produtos where sku_pai = any(${pais}::text[]) group by 1` as any[] : [];
+  return { itens: L, seenc: ev, nomes: Object.fromEntries(nomes.map((n) => [n.sku_pai, n.nome || n.modelo])), variacoes: Object.fromEntries(vars.map((v) => [v.sku_pai, v.n])) };
+}
+async function variacoesInvSol(q: string | null) {
+  const s = String(q || '').trim().toUpperCase(); if (s.length < 3) return { pai: null, variacoes: [] };
+  const [p] = await sql`select sku_pai from operacoes.cad_produtos where sku_pai = ${s} or sku = ${s} limit 1` as any[];
+  const pai = p?.sku_pai || null; if (!pai) return { pai: null, variacoes: [] };
+  const V = await sql`select distinct on (sku) sku, cor, tamanho, nome, ativo from operacoes.cad_produtos where sku_pai = ${pai} order by sku, ativo desc nulls last` as any[];
+  return { pai, variacoes: V };
+}
+async function criarInvSol(eu: Usuario, b: any) {
+  const loja = String(b.loja || 'DIGOS').toUpperCase(); if (!['DIGOS', 'CACAL', 'DROSA'].includes(loja)) throw new Erro(400, 'Loja inválida');
+  const pai = String(b.sku_pai || '').trim().toUpperCase(); if (!pai) throw new Erro(400, 'Informe o SKU pai');
+  const [ok] = await sql`select 1 from operacoes.cad_produtos where sku_pai = ${pai} limit 1`; if (!ok) throw new Erro(400, 'SKU pai não encontrado no cadastro de produtos');
+  const skus = Array.isArray(b.skus) && b.skus.length ? [...new Set(b.skus.map((s: unknown) => String(s).trim().toUpperCase()).filter(Boolean))].slice(0, 200) : null;
+  const [r] = await sql`insert into operacoes.inv_solicitacoes (loja, sku_pai, skus, motivo, solicitado_por, historico)
+    values (${loja}, ${pai}, ${skus}, ${String(b.motivo || '').trim().slice(0, 500) || null}, ${eu.login},
+      ${sql.json([{ para: 'solicitado', por: eu.login, em: new Date().toISOString() }])}) returning *`;
+  return { item: r };
+}
+async function etapaInvSol(eu: Usuario, b: any) {
+  const id = Number(b.id), para = String(b.para || ''); if (!id) throw new Erro(400, 'Solicitação inválida');
+  const [a] = await sql`select * from operacoes.inv_solicitacoes where id = ${id}` as any[]; if (!a) throw new Erro(404, 'Solicitação não encontrada');
+  const de = a.status, i = ETAPAS_INV.indexOf(de), j = ETAPAS_INV.indexOf(para), obs = String(b.obs || '').trim().slice(0, 300) || null;
+  if (para === 'cancelado') { if (!pode(eu, 'inv_solic', 'gerir')) throw new Erro(403, 'Só quem solicita pode cancelar'); }
+  else if (j < 0 || i < 0) throw new Erro(400, 'Etapa inválida');
+  else if (j === i + 1) {   // avançar
+    if (para === 'comercial' ? !pode(eu, 'inv_solic', 'gerir') : !pode(eu, 'inv_solic', 'editar')) throw new Erro(403, para === 'comercial' ? 'A validação comercial é de quem solicita (líder comercial/logístico)' : 'Você não pode avançar esta etapa');
+  } else if (j === i - 1) { if (!pode(eu, 'inv_solic', 'gerir')) throw new Erro(403, 'Só a liderança volta etapa'); }
+  else throw new Erro(409, `Esta solicitação já mudou de etapa (agora: ${de})`);
+  const volta = j >= 0 && j < i, col = (e: string) => e === 'cancelado' ? 'cancelado' : e;
+  const h = [...(a.historico || []), { de, para, por: eu.login, em: new Date().toISOString(), obs, volta: volta || undefined }];
+  const [r] = await sql`update operacoes.inv_solicitacoes set status = ${para}, historico = ${sql.json(h)}, atualizado_em = now(),
+      realizado_por = case when ${para} = 'realizado' then ${eu.login} when ${volta} and ${de} = 'realizado' then null else realizado_por end,
+      realizado_em = case when ${para} = 'realizado' then now() when ${volta} and ${de} = 'realizado' then null else realizado_em end,
+      omie_por = case when ${para} = 'omie' then ${eu.login} when ${volta} and ${de} = 'omie' then null else omie_por end,
+      omie_em = case when ${para} = 'omie' then now() when ${volta} and ${de} = 'omie' then null else omie_em end,
+      plataformas_por = case when ${para} = 'plataformas' then ${eu.login} when ${volta} and ${de} = 'plataformas' then null else plataformas_por end,
+      plataformas_em = case when ${para} = 'plataformas' then now() when ${volta} and ${de} = 'plataformas' then null else plataformas_em end,
+      comercial_por = case when ${para} = 'comercial' then ${eu.login} when ${volta} and ${de} = 'comercial' then null else comercial_por end,
+      comercial_em = case when ${para} = 'comercial' then now() when ${volta} and ${de} = 'comercial' then null else comercial_em end,
+      cancelado_por = case when ${para} = 'cancelado' then ${eu.login} else cancelado_por end,
+      cancelado_em = case when ${para} = 'cancelado' then now() else cancelado_em end
+    where id = ${id} and status = ${de} returning *`;
+  if (!r) throw new Erro(409, 'Alguém mudou esta solicitação agora: recarregue');
+  void col; return { item: r };
+}
+// ---- 29/12 (Douglas): Gestão - Estoque › Sugestão - Corrugados ----
+// Digos, prateleiras (Bloco 2 e Bloco 4), SKUs com pouca/nenhuma saída (separações do Seenc) nos últimos N dias. A montagem das caixas é no portal.
+async function corrugadosEST(diasQ: string | null, maxQ: string | null) {
+  const dias = Math.min(Math.max(Number(diasQ) || 30, 7), 180), max = Math.min(Math.max(Number(maxQ) || 0, 0), 50), de = addDias(hojeBRT(), -dias);
+  const L = await sql`with u as (select max(id) as id from operacoes.rs_sync where status = 'ok' and cnpj_id = 'DIGOS'),
+      est as (select e.sku, e.path_endereco as pos, sum(e.estq_fisico)::float as q from operacoes.rs_estoque e, u
+        where e.sync_id = u.id and e.path_endereco ~ '(^|-)BL(2|4)-' group by 1, 2 having sum(e.estq_fisico) > 0),
+      sai as (select sku, coalesce(sum(qtd), 0)::float as q, max(dia) as ult from operacoes.seenc_acoes
+        where tipo = 'separacao' and cnpj_id = 'DIGOS' and dia >= ${de}::date and coalesce(motivo_abandono, '') = '' and sku in (select sku from est) group by 1),
+      ult as (select sku, max(dia) as ult from operacoes.seenc_acoes where tipo = 'separacao' and cnpj_id = 'DIGOS' and coalesce(motivo_abandono, '') = '' and sku in (select sku from est) group by 1),
+      alo as (select sku, max(dia) as ult from operacoes.seenc_acoes where tipo = 'alocacao' and cnpj_id = 'DIGOS' and sku in (select sku from est) group by 1),
+      meta as (select distinct on (sku) sku, sku_pai, cor, tamanho, nome from operacoes.cad_produtos where sku in (select sku from est) order by sku, ativo desc nulls last)
+    select est.sku, est.pos, est.q, coalesce(sai.q, 0) as saidas, ult.ult::text as ult_saida, alo.ult::text as ult_alocacao,
+      m.sku_pai, m.cor, m.tamanho, m.nome
+    from est left join sai on sai.sku = est.sku left join ult on ult.sku = est.sku left join alo on alo.sku = est.sku left join meta m on m.sku = est.sku
+    where coalesce(sai.q, 0) <= ${max}` as any[];
+  const [sy] = await sql`select coalesce(fim, atualizado_em) as em from operacoes.rs_sync where status = 'ok' and cnpj_id = 'DIGOS' order by id desc limit 1` as any[];
+  return { dias, max, de, estoque_em: sy?.em || null, linhas: L };
 }
 async function conferidosCX(lojas: string[]) {
   return await sql`select distinct b.loja, b.canal, x.pedido, b.envio, b.em, b.por from operacoes.cx_bipes b
@@ -6668,6 +6751,12 @@ Deno.serve(async (req) => {
       const eu = await usuarioDaRequisicao(req, 'estoque', 'ver');
       return json(await rastreioEST(url.searchParams, pode(eu, 'estoque', 'editar') || pode(eu, 'pessoas', 'editar')));
     }
+    // ---- 29/12: Solicitação Inventários + Sugestão Corrugados
+    if (rota === '/estoque/inv-solicitacoes' && req.method === 'GET') { await usuarioDaRequisicao(req, 'inv_solic', 'ver'); return json(await listaInvSol()); }
+    if (rota === '/estoque/inv-solicitacoes/variacoes' && req.method === 'GET') { await usuarioDaRequisicao(req, 'inv_solic', 'ver'); return json(await variacoesInvSol(url.searchParams.get('q'))); }
+    if (rota === '/estoque/inv-solicitacoes' && req.method === 'POST') { const eu = await usuarioDaRequisicao(req, 'inv_solic', 'gerir'); return json(await criarInvSol(eu, await req.json().catch(() => ({})))); }
+    if (rota === '/estoque/inv-solicitacoes/etapa' && req.method === 'POST') { const eu = await usuarioDaRequisicao(req, 'inv_solic', 'editar'); return json(await etapaInvSol(eu, await req.json().catch(() => ({})))); }
+    if (rota === '/estoque/corrugados' && req.method === 'GET') { await usuarioDaRequisicao(req, 'estoque', 'ver'); return json(await corrugadosEST(url.searchParams.get('dias'), url.searchParams.get('max'))); }
     if (rota === '/estoque/avaliacao' && req.method === 'GET') {
       await usuarioDaRequisicao(req, 'estoque', 'ver');
       return json(await cacheProd(`aval|${url.searchParams.toString()}`, 5 * 60e3, () => avaliacaoEST(url.searchParams)));
