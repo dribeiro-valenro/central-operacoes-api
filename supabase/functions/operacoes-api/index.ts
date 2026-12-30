@@ -2540,6 +2540,18 @@ async function corrugadosEST(diasQ: string | null, maxQ: string | null) {
   const [sy] = await sql`select coalesce(fim, atualizado_em) as em from operacoes.rs_sync where status = 'ok' and cnpj_id = 'DIGOS' order by id desc limit 1` as any[];
   return { dias, max, de, estoque_em: sy?.em || null, linhas: L };
 }
+// 30/12 (Douglas): Pendências › Relatório - Resumo: trocas e cancelamentos decididos no período (data da decisão do Comercial)
+async function relatorioVA(deQ: string | null, ateQ: string | null) {
+  const re = /^\d{4}-\d{2}-\d{2}$/, ate = re.test(String(ateQ)) ? String(ateQ) : hojeBRT(), de = re.test(String(deQ)) ? String(deQ) : ate;
+  if (de > ate) throw new Erro(400, 'A data inicial é depois da final');
+  const L = await sql`select id, canal, loja, pedido, pacote, sku, qtd::float as qtd, forma, coleta_dia::text as coleta_dia, status, resultado, sku_troca,
+      decidido_por, decidido_em, concluido_por, concluido_em, plataforma_em
+    from operacoes.va_tratativas
+    where decidido_em is not null and (decidido_em at time zone 'America/Sao_Paulo')::date between ${de}::date and ${ate}::date
+      and (status = 'cancelar' or resultado = 'cancelado' or (sku_troca is not null and (status = 'separar' or resultado = 'trocado')))
+    order by decidido_em` as any[];
+  return { de, ate, itens: L };
+}
 async function conferidosCX(lojas: string[]) {
   return await sql`select distinct b.loja, b.canal, x.pedido, b.envio, b.em, b.por from operacoes.cx_bipes b
     cross join lateral (select b.pedido union select i.pedido from operacoes.va_itens i join operacoes.va_cargas c on c.id = i.carga_id
@@ -6910,6 +6922,10 @@ Deno.serve(async (req) => {
     if (rota === '/vendas-abertas/enderecos' && req.method === 'GET') {
       await usuarioDaRequisicao(req, 'vendas_abertas', 'ver');
       return json(await enderecosSkuVA(url.searchParams.get('skus')));
+    }
+    if (rota === '/vendas-abertas/relatorio' && req.method === 'GET') {
+      await usuarioDaRequisicao(req, 'vendas_abertas', 'ver');
+      return json(await relatorioVA(url.searchParams.get('de'), url.searchParams.get('ate')));
     }
     if (rota === '/cross-conferencia' && req.method === 'GET') {
       await usuarioDaRequisicao(req, 'vendas_abertas', 'ver');
